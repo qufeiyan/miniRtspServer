@@ -1,5 +1,5 @@
 use linked_hash_map::LinkedHashMap;
-use crate::{auth::{self, AuthHeaderGenerator, AuthType}, connection::Connection, handler::TeardownHandler, request::{self, RtspRequest}, response::RtspResponse};
+use crate::{auth::{self, AuthHeaderGenerator}, connection::Connection, handler::TeardownHandler, request::{self, RtspRequest}, response::RtspResponse};
 use crate::handler::{DescribeHandler, Handler, OptionsHandler, PlayHandler, SetupHandler};
 pub struct Router;
 
