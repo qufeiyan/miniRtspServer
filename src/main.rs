@@ -1,10 +1,11 @@
-#![feature(write_all_vectored)]
+// #![feature(write_all_vectored)]
 use std::io::Write;
 use std::{net::{IpAddr, UdpSocket}, sync::Arc};
 mod server;
 use server::Server;
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let env = env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "info");
     let mut builder = env_logger::Builder::from_env(env);
     builder.format(|buf, record| {
@@ -36,12 +37,18 @@ fn main() {
         Some(ip) => {
             let ip_with_port = format!("{}:5544", ip);
             let home_dir = std::env::var("HOME").expect("HOME not set");
-            let relative_path = "coder/rust/miniRtspServer/test.h265";
-            let stream_file = format!("{}/{}", home_dir, relative_path);
-            let video_file = Arc::new(stream_file);
-            let server = Server::new(&ip_with_port, video_file);
+            let default_video = format!("{}/coder/rust/miniRtspServer/test.h265", home_dir);
+
+            // 用法: miniRtspServer [video_file] [audio_file]
+            // audio_file 根据扩展名选择编码: .aac/.adts, .wav, .pcm,
+            // .alaw/.g711a, .ulaw/.g711u。
+            let args: Vec<String> = std::env::args().collect();
+            let video_file = Arc::new(args.get(1).cloned().unwrap_or(default_video));
+            let audio_file = args.get(2).map(|path| Arc::new(path.clone()));
+
+            let server = Server::new(&ip_with_port, video_file, audio_file);
             log::info!("Listening on {}", ip_with_port);
-            server.run();
+            server.run().await;
         }
         None => {
             log::error!("get local ip failed");

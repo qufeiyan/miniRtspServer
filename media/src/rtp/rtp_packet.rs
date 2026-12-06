@@ -1,5 +1,6 @@
-use std::io::Write;
-use crate::codec::parse::NaluIterator;
+use std::io::{Result, Write};
+use std::time::{Duration, Instant};
+
 pub const RTP_MAX_PACKET_SIZE: usize = 1400;
 
 #[derive(Debug, Clone)]
@@ -49,9 +50,214 @@ impl RtpPacket {
         bytes.extend(&*self.payload);
         bytes
     }
+
+    /// 输出一个裸 RTP 包；是否加 `$` interleaved 头由输出目标决定。
+    pub fn write_to(&self, out: &mut dyn RtpOutput) -> Result<()> {
+        out.write_packet(&self.to_bytes())
+    }
 }
 
-pub trait RtpSink: Send + Sync {
-    fn handle(&mut self, nalu: &[u8], write_stream: Box<dyn Write>);
-    fn get_nalu_iter(&self) -> NaluIterator;
+/// RTP 包的输出目标。
+///
+/// sink 只产生裸 RTP 包：
+/// - TCP 用 `InterleavedOutput` 加 `$ <channel> <len16>` 头；
+/// - UDP 用 `PacketBuffer` 收集后逐包 `send_to`。
+///
+/// 这样 UDP 路径不会先拼一个 `$` 帧再把它拆掉。
+pub trait RtpOutput {
+    fn write_packet(&mut self, packet: &[u8]) -> Result<()>;
+}
+
+/// 收集裸 RTP 包。`data` + `spans` 避免每个包单独分配。
+#[derive(Default)]
+pub struct PacketBuffer {
+    data: Vec<u8>,
+    spans: Vec<(usize, usize)>,
+}
+
+impl PacketBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.spans.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// 按发送顺序迭代每个裸 RTP 包。
+    pub fn packets(&self) -> impl Iterator<Item = &[u8]> {
+        self.spans
+            .iter()
+            .map(|&(offset, len)| &self.data[offset..offset + len])
+    }
+}
+
+impl RtpOutput for PacketBuffer {
+    fn write_packet(&mut self, packet: &[u8]) -> Result<()> {
+        self.spans.push((self.data.len(), packet.len()));
+        self.data.extend_from_slice(packet);
+        Ok(())
+    }
+}
+
+/// RTSP TCP interleaved 输出：`$ <channel> <len16> <rtp packet>`。
+pub struct InterleavedOutput<'a> {
+    channel: u8,
+    writer: &'a mut dyn Write,
+}
+
+impl<'a> InterleavedOutput<'a> {
+    pub fn new(channel: u8, writer: &'a mut dyn Write) -> Self {
+        Self { channel, writer }
+    }
+}
+
+impl RtpOutput for InterleavedOutput<'_> {
+    fn write_packet(&mut self, packet: &[u8]) -> Result<()> {
+        let len = packet.len() as u16;
+        self.writer.write_all(&[
+            0x24,
+            self.channel,
+            ((len >> 8) & 0xFF) as u8,
+            (len & 0xFF) as u8,
+        ])?;
+        self.writer.write_all(packet)
+    }
+}
+
+/// RTCP SR 需要的发送统计。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpStats {
+    /// 已发送的 RTP 包数。
+    pub packets: u32,
+    /// 已发送的 RTP payload 字节数（不含 RTP 头）。
+    pub octets: u32,
+    /// 下一个要用的 RTP 时间戳。
+    pub timestamp: u32,
+    /// 最近一次实际发送的 RTP 时间戳。
+    pub last_rtp: u32,
+    /// 最近一次实际发送的时刻；None 表示还没发过包。
+    pub last_sent: Option<Instant>,
+}
+
+impl RtpStats {
+    /// 把最近一次发包的 `(Instant, RTP)` 外推到 `now`。
+    ///
+    /// RTCP SR 要求 NTP 与 RTP 对应同一时刻。sink 只在发送帧时更新
+    /// `last_sent`，所以这里按 clock_rate 把 RTP 往前推：
+    ///
+    /// ```text
+    /// rtp_now = last_rtp + (now - last_sent) * clock_rate
+    /// ```
+    ///
+    /// 超过 1 秒没发包说明该 track 已经停发，不再外推，避免 SR 的时间戳
+    /// 越跑越远。
+    pub fn rtp_at(&self, clock_rate: u32, now: Instant) -> u32 {
+        match self.last_sent {
+            Some(sent_at) if self.packets > 0 => {
+                let elapsed = now.saturating_duration_since(sent_at);
+                if elapsed > Duration::from_secs(1) {
+                    self.last_rtp
+                } else {
+                    let delta = (elapsed.as_secs_f64() * clock_rate as f64) as u32;
+                    self.last_rtp.wrapping_add(delta)
+                }
+            }
+            // 还没开始发包时，timestamp 就是首包的 RTP 时间戳。
+            _ => self.timestamp,
+        }
+    }
+}
+
+/// 一路媒体的 RTP 打包器。
+///
+/// 视频和音频统一成“一次产出下一帧”的拉模型：sink 自己持有媒体源
+/// （文件 AU 迭代器 / 音频源），发送任务只负责按 `frame_duration()`
+/// 节流、把包写出去。
+pub trait RtpSink: Send {
+    /// 产出下一帧的 RTP 包（一帧可能拆成多个包）。
+    ///
+    /// 返回 `false` 表示媒体源已经结束。
+    fn handle_next(&mut self, out: &mut dyn RtpOutput) -> bool;
+    /// 一帧的播放时长，发送任务用它设置 ticker。
+    fn frame_duration(&self) -> Duration;
+    /// RTP 时钟频率，RTCP SR 外推用。
+    fn clock_rate(&self) -> u32;
+    /// SSRC，RTCP SR / BYE 用。
+    fn ssrc(&self) -> u32;
+    /// 当前计数器，用于生成 RTCP SR。
+    fn stats(&self) -> RtpStats;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_buffer_keeps_packet_boundaries() {
+        let mut buf = PacketBuffer::new();
+        buf.write_packet(&[1, 2]).unwrap();
+        buf.write_packet(&[3, 4, 5]).unwrap();
+
+        let packets: Vec<&[u8]> = buf.packets().collect();
+        assert_eq!(packets, vec![&[1u8, 2][..], &[3u8, 4, 5][..]]);
+        assert!(!buf.is_empty());
+
+        buf.clear();
+        assert!(buf.is_empty());
+        assert_eq!(buf.packets().count(), 0);
+    }
+
+    #[test]
+    fn interleaved_output_prefixes_channel_and_length() {
+        let mut buf = Vec::new();
+        {
+            let mut out = InterleavedOutput::new(3, &mut buf);
+            out.write_packet(&[1, 2, 3, 4]).unwrap();
+        }
+        assert_eq!(buf, vec![0x24, 3, 0x00, 0x04, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn rtp_at_extrapolates_from_last_sent_packet() {
+        let now = Instant::now();
+        let stats = RtpStats {
+            packets: 10,
+            last_rtp: 9000,
+            last_sent: Some(now - Duration::from_millis(40)),
+            ..Default::default()
+        };
+
+        // 40ms * 90000 = 3600
+        let rtp = stats.rtp_at(90000, now);
+        assert!(
+            (9000 + 3599..=9000 + 3601).contains(&rtp),
+            "rtp = {rtp}"
+        );
+    }
+
+    #[test]
+    fn rtp_at_does_not_extrapolate_stale_or_empty_stats() {
+        let now = Instant::now();
+
+        let stale = RtpStats {
+            packets: 10,
+            last_rtp: 500,
+            last_sent: Some(now - Duration::from_secs(3)),
+            ..Default::default()
+        };
+        assert_eq!(stale.rtp_at(90000, now), 500);
+
+        // 还没发过包时返回首包时间戳。
+        let empty = RtpStats {
+            timestamp: 42,
+            ..Default::default()
+        };
+        assert_eq!(empty.rtp_at(90000, now), 42);
+    }
 }

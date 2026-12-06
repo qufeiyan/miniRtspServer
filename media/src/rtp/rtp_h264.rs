@@ -1,149 +1,337 @@
 use std::fs::File;
-use std::io::{IoSlice, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use crate::codec::au::{
+    AccessUnit, AuIterator, Codec, FileAuIterator, MAX_START_SKIP_AUS,
+};
+use crate::codec::sps::FrameRate;
 use crate::codec::parse::NaluIterator;
 use crate::rtp::rtp_packet::RtpPacket;
 
-use super::rtp_packet::{RtpSink, RTP_MAX_PACKET_SIZE};
+use super::rtp_packet::{RtpOutput, RtpSink, RtpStats, RTP_MAX_PACKET_SIZE};
 
 const NALU_HEADER_SIZE: usize = 1;
 
 pub struct RtpSinkH264 {
-    payload_type: u8,
     clock_rate: u32,
-    fps: u32,
+    frame_rate: FrameRate,
     packet: RtpPacket,
-    ssrc: u32,
     filename: Arc<String>,
     infinite: bool,
+    /// 惰性打开的 AU 迭代器，起播时跳到第一个 IDR。
+    au_iter: Option<FileAuIterator>,
+    /// `skip_to_first_idr` 找到的 IDR，先于迭代器剩余部分发送。
+    pending: Option<AccessUnit>,
+    packets: u32,
+    octets: u32,
+    last_rtp: u32,
+    last_sent: Option<Instant>,
+    /// RTP 时间戳的精确分数累加器（分子），含义同 `RtpSinkH265`。
+    timestamp_acc: u64,
 }
 
 impl RtpSinkH264 {
-    pub fn new(filename: Arc<String>, payload_type: u8, clock_rate: u32, fps: u32, ssrc: u32, infinite: bool) -> Self {
+    pub fn new(filename: Arc<String>, payload_type: u8, clock_rate: u32, frame_rate: FrameRate, ssrc: u32, infinite: bool) -> Self {
         let sequence_number = 0;
         let timestamp: u32 = 0;
         let packet = RtpPacket::new(payload_type, sequence_number, timestamp, ssrc, false);
         RtpSinkH264 {
-            payload_type,
             clock_rate,
-            fps,
+            frame_rate,
             packet,
-            ssrc,
             filename,
             infinite,
+            au_iter: None,
+            pending: None,
+            packets: 0,
+            octets: 0,
+            last_rtp: 0,
+            last_sent: None,
+            timestamp_acc: 0,
         }
     }
 
-    pub fn ssrc(&self) -> u32 {
-        self.ssrc
+    /// 首次播放时打开文件并跳到第一个 IDR。
+    fn ensure_started(&mut self) {
+        if self.au_iter.is_some() {
+            return;
+        }
+
+        let mut iter = self.get_au_iter();
+        let (first, skipped) = iter.skip_to_first_idr(MAX_START_SKIP_AUS);
+        if skipped > 0 {
+            log::info!("skipped {} AU(s) before the first IDR", skipped);
+        }
+        if first.is_none() && skipped >= MAX_START_SKIP_AUS {
+            log::warn!(
+                "no IDR in the first {} AUs, start from current position",
+                MAX_START_SKIP_AUS
+            );
+        }
+        self.pending = first;
+        self.au_iter = Some(iter);
     }
 
-}
-//！ FU-A  header for H264
-//+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-//| FU indicator  |   FU header   |                               |
-//+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-// 0                   1                   2                   3
-// 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 
-//+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-//|F|NRI|  Type   |S|E|R|  Type   |                               |
-impl RtpSink for RtpSinkH264 {
-    fn handle(&mut self, nalu: &[u8], mut write_stream: Box<dyn Write>) {
-        let rtp_packet: &mut RtpPacket = &mut self.packet;
+    /// 写完一个 RTP 包后更新 RTCP 统计。
+    fn record_packet(&mut self) {
+        self.packets = self.packets.wrapping_add(1);
+        self.octets = self.octets.wrapping_add(self.packet.payload.len() as u32);
+    }
+
+    /// 发送一个 NALU.
+    ///
+    /// `last_of_au` 表示它是当前 AU 的最后一个 NALU, marker 只会打在它的
+    /// 最后一个 RTP 包上; 同一 AU 内其它包(包括参数集) marker 都为 0.
+    fn send_nalu(&mut self, nalu: &[u8], last_of_au: bool, out: &mut dyn RtpOutput) {
+        if nalu.is_empty() {
+            return;
+        }
+
         let nalu_type = nalu[0];
 
-        let mut send_packet = |rtp_packet: &mut RtpPacket| {
-            let len = rtp_packet.payload.len() + 12;
-            let interleaved: &[u8] = &[0x24, 0, ((len >> 8) & 0xFF) as u8, (len & 0xFF) as u8];
-            write_stream
-                .write_all_vectored(&mut [
-                    IoSlice::new(interleaved),
-                    IoSlice::new(rtp_packet.to_bytes().as_slice()),
-                ])
-                .unwrap();
-        };
-
         if nalu.len() <= RTP_MAX_PACKET_SIZE {
-            rtp_packet.payload.extend_from_slice(&nalu[..nalu.len()]);
-            rtp_packet.marker = true;
+            self.packet.payload.extend_from_slice(nalu);
+            self.packet.marker = last_of_au;
+            self.packet.write_to(out).unwrap();
+            self.record_packet();
 
-            send_packet(rtp_packet);
-
-            rtp_packet.payload.clear();
-            rtp_packet.sequence_number += 1;
-            rtp_packet.marker = false;
-
-            if (nalu_type & 0x1F) == 7 || (nalu_type & 0x1F) == 8 {
-                return;
-            }
-        } else {
-            let pkt_num = nalu.len() / RTP_MAX_PACKET_SIZE;
-            let remain_pkt_size = nalu.len() % RTP_MAX_PACKET_SIZE;
-            let mut pos = NALU_HEADER_SIZE; // skip nalu header
-
-            for i in 0..pkt_num {
-                // F/NRI bit 保持不变, Type 为 28
-                rtp_packet.payload.insert(0, (nalu_type & 0xE0) | 28);
-                rtp_packet.payload.insert(1, nalu_type & 0x1F);
-
-                if i == 0 {
-                    rtp_packet.payload[1] |= 0x80; // start
-                } else if remain_pkt_size <= NALU_HEADER_SIZE && i == pkt_num - 1 {
-                    rtp_packet.payload[1] |= 0x40; // end
-                    rtp_packet.marker = true;
-                }
-
-                rtp_packet
-                    .payload
-                    .extend_from_slice(&nalu[pos..pos + RTP_MAX_PACKET_SIZE]);
-
-                send_packet(rtp_packet);
-
-                rtp_packet.payload.clear();
-                rtp_packet.sequence_number += 1;
-                pos += RTP_MAX_PACKET_SIZE;
-            }
-
-            if remain_pkt_size > NALU_HEADER_SIZE {
-                rtp_packet.payload.insert(0, (nalu_type & 0xE0) | 28);
-                rtp_packet.payload.insert(1, nalu_type & 0x1F);
-                rtp_packet.payload[1] |= 0x40; // end
-                rtp_packet.marker = true;
-
-                log::info!(
-                    "pos: {} remain: {} nalu.len: {}",
-                    pos,
-                    remain_pkt_size,
-                    nalu.len()
-                );
-                rtp_packet
-                    .payload
-                    .extend_from_slice(&nalu[pos..pos + remain_pkt_size - NALU_HEADER_SIZE]);
-
-                send_packet(rtp_packet);
-
-                rtp_packet.payload.clear();
-                rtp_packet.sequence_number += 1;
-            }
-            rtp_packet.marker = false;
+            self.packet.payload.clear();
+            self.packet.sequence_number = self.packet.sequence_number.wrapping_add(1);
+            return;
         }
-        rtp_packet.timestamp += self.clock_rate / self.fps;
+
+        // FU-A 分片: 每个 RTP 包的数据不超过 RTP_MAX_PACKET_SIZE - FU 头长度
+        let max_frag = RTP_MAX_PACKET_SIZE - 2; // FU indicator + FU header
+        let mut pos = NALU_HEADER_SIZE; // 跳过原始 NAL header
+        let mut first = true;
+
+        while pos < nalu.len() {
+            let end = (pos + max_frag).min(nalu.len());
+            let last = end == nalu.len();
+
+            // FU indicator: 保留 F/NRI, Type = 28
+            self.packet.payload.push((nalu_type & 0xE0) | 28);
+            // FU header: S/E + 原始 NAL type
+            let mut fu_header = nalu_type & 0x1F;
+            if first {
+                fu_header |= 0x80; // start
+            }
+            if last {
+                fu_header |= 0x40; // end
+            }
+            self.packet.payload.push(fu_header);
+
+            self.packet.marker = last && last_of_au;
+            self.packet.payload.extend_from_slice(&nalu[pos..end]);
+
+            self.packet.write_to(out).unwrap();
+            self.record_packet();
+            self.packet.payload.clear();
+            self.packet.sequence_number = self.packet.sequence_number.wrapping_add(1);
+
+            pos = end;
+            first = false;
+        }
+    }
+}
+
+// STAP-A header for H264
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |STAP-A NAL HDR |         NALU 1 Size           | NALU 1 HDR    |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |                         NALU 1 Data                           |
+// :                                                               :
+// +               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |               | NALU 2 Size                   | NALU 2 HDR    |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |                         NALU 2 Data                           |
+// :                                                               :
+// |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |                               :...OPTIONAL RTP padding        |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+//
+// FU-A header for H264
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// | FU indicator  |   FU header   |                               |
+// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+// |F|NRI|  Type   |S|E|R|  Type   |                               |
+impl RtpSinkH264 {
+    /// 发送一个 AU 的所有 NAL。
+    ///
+    /// 同一个 AU 内的 NAL/FU 共用一个 RTP 时间戳，marker 只打在最后一个包上。
+    pub fn handle_au(&mut self, au: &AccessUnit, out: &mut dyn RtpOutput) {
+        if au.is_empty() {
+            return;
+        }
+
+        let au_timestamp = self.packet.timestamp;
+        let sent_at = Instant::now();
+        let last_idx = au.nalus.len() - 1;
+        for (i, nalu) in au.nalus.iter().enumerate() {
+            self.send_nalu(nalu, i == last_idx, out);
+        }
+
+        // 记录最近一次实际发包的 (Instant, RTP)，供 RTCP SR 外推。
+        self.last_rtp = au_timestamp;
+        self.last_sent = Some(sent_at);
+
+        // RTP 时间戳按 AU(帧) 递增, 同一 AU 内所有 NAL / FU 分片共用。
+        // 分数累加保持精确时钟率, 见 `RtpSinkH265::handle_au` 的说明。
+        self.timestamp_acc = self
+            .timestamp_acc
+            .wrapping_add(self.clock_rate as u64 * self.frame_rate.den as u64);
+        self.packet.timestamp = (self.timestamp_acc / self.frame_rate.num as u64) as u32;
     }
 
-    fn get_nalu_iter(&self) -> NaluIterator {
+    fn get_au_iter(&self) -> FileAuIterator {
         let mut file = File::open(self.filename.as_ref()).unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
-        NaluIterator::new(file, self.infinite)
+        AuIterator::new(NaluIterator::new(file, self.infinite), Codec::H264)
     }
 }
 
-impl IntoIterator for RtpSinkH264 {
-    type Item = Vec<u8>;
-    type IntoIter = NaluIterator;
+impl RtpSink for RtpSinkH264 {
+    fn handle_next(&mut self, out: &mut dyn RtpOutput) -> bool {
+        self.ensure_started();
+        if let Some(au) = self.pending.take() {
+            self.handle_au(&au, out);
+            return true;
+        }
 
-    fn into_iter(self) -> Self::IntoIter {
-        let file = File::open(self.filename.as_ref()).unwrap();
-        NaluIterator::new(file, self.infinite)
+        match self.au_iter.as_mut().and_then(|iter| iter.next()) {
+            Some(au) => {
+                self.handle_au(&au, out);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn frame_duration(&self) -> Duration {
+        self.frame_rate.duration()
+    }
+
+    fn clock_rate(&self) -> u32 {
+        self.clock_rate
+    }
+
+    fn ssrc(&self) -> u32 {
+        self.packet.ssrc
+    }
+
+    fn stats(&self) -> RtpStats {
+        RtpStats {
+            packets: self.packets,
+            octets: self.octets,
+            timestamp: self.packet.timestamp,
+            last_rtp: self.last_rtp,
+            last_sent: self.last_sent,
+        }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtp::rtp_packet::PacketBuffer;
+
+    fn sink() -> RtpSinkH264 {
+        RtpSinkH264::new(Arc::new(String::new()), 96, 90000, FrameRate::default(), 1, false)
+    }
+
+    /// 解析裸 RTP 包, 返回 (marker, seq, timestamp, payload)
+    fn parse_packets(buf: &PacketBuffer) -> Vec<(bool, u16, u32, Vec<u8>)> {
+        buf.packets()
+            .map(|pkt| {
+                let marker = pkt[1] & 0x80 != 0;
+                let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+                let ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                (marker, seq, ts, pkt[12..].to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_timestamp_per_au_and_marker_on_last_packet() {
+        let mut sink = sink();
+        let mut buf = PacketBuffer::new();
+
+        let au1 = AccessUnit {
+            nalus: vec![
+                vec![0x67, 0x42],       // SPS
+                vec![0x65, 0x80, 0x01], // IDR 第一片
+                vec![0x65, 0x00, 0x02], // IDR 第二片
+            ],
+            ..Default::default()
+        };
+        sink.handle_au(&au1, &mut buf);
+
+        let pkts = parse_packets(&buf);
+        assert_eq!(pkts.len(), 3);
+        assert!(pkts.iter().all(|(_, _, ts, _)| *ts == 0));
+        assert!(!pkts[0].0);
+        assert!(!pkts[1].0);
+        assert!(pkts[2].0);
+
+        buf.clear();
+        let au2 = AccessUnit {
+            nalus: vec![vec![0x41, 0x80, 0x03]], // P
+            ..Default::default()
+        };
+        sink.handle_au(&au2, &mut buf);
+
+        let pkts = parse_packets(&buf);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].2, 3600);
+        assert!(pkts[0].0);
+    }
+
+    #[test]
+    fn stats_track_packets_octets_and_timestamp() {
+        let mut sink = sink();
+        let mut buf = PacketBuffer::new();
+        sink.handle_au(
+            &AccessUnit {
+                nalus: vec![vec![0x67, 0x42], vec![0x65, 0x80, 0x01]],
+                ..Default::default()
+            },
+            &mut buf,
+        );
+
+        let stats = sink.stats();
+        assert_eq!(stats.packets, 2);
+        // payload 不含 RTP 头
+        assert_eq!(stats.octets, 2 + 3);
+        // SR 用的是下一个包的媒体时刻
+        assert_eq!(stats.timestamp, 3600);
+        // 最近一次实际发包的锚点
+        assert_eq!(stats.last_rtp, 0);
+        assert!(stats.last_sent.is_some());
+    }
+
+    #[test]
+    fn fu_a_handles_boundary_sizes() {
+        for size in [1401usize, 2800, 2801] {
+            let mut sink = sink();
+            let mut buf = PacketBuffer::new();
+            let mut nalu = vec![0x65];
+            nalu.resize(size, 0x11);
+
+            sink.handle_au(
+                &AccessUnit {
+                    nalus: vec![nalu],
+                    ..Default::default()
+                },
+                &mut buf,
+            );
+
+            let pkts = parse_packets(&buf);
+            assert!(pkts.len() >= 2);
+            assert_eq!(pkts[0].3[0], 0x7c); // FU-A indicator
+            assert!(pkts[0].3[1] & 0x80 != 0); // start
+            assert!(pkts.last().unwrap().3[1] & 0x40 != 0); // end
+            assert!(pkts.last().unwrap().0); // marker on last fragment
+        }
+    }
+}

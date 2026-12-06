@@ -1,0 +1,127 @@
+//! 音频源抽象。
+//!
+//! `AudioSource` 只负责按帧产生编码后的 payload，RTP 打包由
+//! `rtp::rtp_audio` 负责。这样 G.711 和 AAC 可以共用同一个发送循环。
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::sdp::Fmtp;
+
+use super::aac::AacSource;
+use super::g711::G711Source;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCodec {
+    Pcma,
+    Pcmu,
+    Aac,
+}
+
+impl AudioCodec {
+    pub fn payload_type(self) -> u8 {
+        match self {
+            AudioCodec::Pcma => 8,
+            AudioCodec::Pcmu => 0,
+            AudioCodec::Aac => 97,
+        }
+    }
+
+    pub fn encoding_name(self) -> &'static str {
+        match self {
+            AudioCodec::Pcma => "PCMA",
+            AudioCodec::Pcmu => "PCMU",
+            AudioCodec::Aac => "MPEG4-GENERIC",
+        }
+    }
+
+    pub fn clock_rate(self) -> u32 {
+        match self {
+            AudioCodec::Pcma | AudioCodec::Pcmu => 8000,
+            // AAC 的真实采样率在 ADTS 头里，这里只是兜底值。
+            AudioCodec::Aac => 44100,
+        }
+    }
+
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioTrackInfo {
+    pub codec: AudioCodec,
+    pub payload_type: u8,
+    pub clock_rate: u32,
+    pub channels: u8,
+    /// 一帧对应的 RTP 时间戳增量。
+    pub samples_per_frame: u32,
+    pub fmtp: Option<Fmtp>,
+}
+
+impl AudioTrackInfo {
+    /// 一帧的播放时长，用于发送节流。
+    pub fn frame_duration(&self) -> Duration {
+        // 用纳秒精度，避免微秒截断让发送节流偏快。例如 AAC 的
+        // 1024/44100 = 23219.95us，用微秒会被截成 23219us，音频时钟
+        // 长期快约 0.004%，与视频时间戳一起累积成音视频漂移。
+        let nanos =
+            (self.samples_per_frame as u64 * 1_000_000_000) / self.clock_rate.max(1) as u64;
+        Duration::from_nanos(nanos.max(1))
+    }
+}
+
+#[derive(Debug)]
+pub struct AudioFrame {
+    /// 编码后的原始 payload。AAC 是去掉 ADTS 头后的 raw frame；G.711 是编码字节。
+    pub data: Vec<u8>,
+    /// 该帧对应的 RTP 时间戳增量。
+    pub samples: u32,
+    /// AAC-hbr 的 AU header（AU-headers-length + AU-size/index）。
+    /// G.711 为 None。
+    pub au_header: Option<Vec<u8>>,
+}
+
+pub trait AudioSource: Send {
+    fn info(&self) -> &AudioTrackInfo;
+    fn next_frame(&mut self) -> Option<AudioFrame>;
+}
+
+pub fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn AudioSource>> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "aac" | "adts" => Ok(Box::new(AacSource::open(path, infinite)?)),
+        "wav" => Ok(Box::new(G711Source::open_wav(path, infinite)?)),
+        "pcm" | "raw" => Ok(Box::new(G711Source::open_pcm(
+            path,
+            infinite,
+            AudioCodec::Pcma,
+        )?)),
+        "alaw" | "g711a" | "pcma" => Ok(Box::new(G711Source::open_encoded(
+            path,
+            infinite,
+            AudioCodec::Pcma,
+        )?)),
+        "ulaw" | "g711u" | "pcmu" => Ok(Box::new(G711Source::open_encoded(
+            path,
+            infinite,
+            AudioCodec::Pcmu,
+        )?)),
+        _ => {
+            // 没有扩展名时按文件头猜：RIFF 开头当 WAV，否则按 16-bit PCM。
+            let bytes = std::fs::read(path)?;
+            if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+                Ok(Box::new(G711Source::from_wav_bytes(&bytes, infinite)?))
+            } else {
+                Ok(Box::new(G711Source::from_pcm_bytes(
+                    &bytes,
+                    infinite,
+                    AudioCodec::Pcma,
+                )))
+            }
+        }
+    }
+}

@@ -1,15 +1,72 @@
-use std::{collections::HashMap, fs::File, sync::{mpsc::Sender, Arc, Mutex}};
-use crate::{codec::parse::ParameterSet, rtp::{rtp_h264::RtpSinkH264, rtp_h265::RtpSinkH265, rtp_packet::RtpSink}, sdp::{Fmtp, H264Fmtp, H265Fmtp, MediaInfo, RtpMap, SDP}};
-use crate::codec::parse;
+use std::{
+    collections::HashMap,
+    fs::File,
+    net::{IpAddr, UdpSocket},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::watch;
 
-const RTP_PAYLOAD_TYPE_H26X: u8 = 96; // 媒体类型-视频
-const RTP_PAYLOAD_TYPE_AAC: u8 = 97;  // 媒体类型-音频
-const RTP_PAYLOAD_TYPE_PCMA: u8 = 8;  // 媒体类型-音频
+use crate::{
+    audio::{open_audio_source, AudioCodec, AudioTrackInfo},
+    codec::{
+        parse,
+        sps::{self, FrameRate},
+    },
+    rtp::{
+        rtp_audio::RtpSinkAudio,
+        rtp_h264::RtpSinkH264,
+        rtp_h265::RtpSinkH265,
+        rtp_packet::{RtpSink, RtpStats},
+    },
+    sdp::{Fmtp, H264Fmtp, H265Fmtp, MediaInfo, RtpMap, SDP},
+};
 
-pub enum Track{
+const RTP_PAYLOAD_TYPE_H26X: u8 = 96;
+pub const VIDEO_SSRC: u32 = 12345678;
+pub const AUDIO_SSRC: u32 = 12345679;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Track {
     Audio,
-    Video,    
+    Video,
     Uninitialized,
+}
+
+impl Track {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Track::Audio => "audio",
+            Track::Video => "video",
+            Track::Uninitialized => "uninitialized",
+        }
+    }
+
+    /// 从 SETUP 的 track URL 判断是视频还是音频。
+    ///
+    /// 只看路径最后一段，避免 mountpoint 里出现 `audio` 之类的词时误判：
+    /// `track1`/`video` → 视频，`track2`/`audio` → 音频。
+    /// 支持绝对 URL、相对路径以及带 query/fragment 的写法。
+    pub fn from_url(url: &str) -> Option<Self> {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        // 去掉 scheme://authority，只保留路径。
+        let path = match path.find("://") {
+            Some(scheme_end) => {
+                let rest = &path[scheme_end + 3..];
+                match rest.find('/') {
+                    Some(slash) => &rest[slash..],
+                    None => "/",
+                }
+            }
+            None => path,
+        };
+
+        let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        match last.to_ascii_lowercase().as_str() {
+            "track1" | "video" => Some(Track::Video),
+            "track2" | "audio" => Some(Track::Audio),
+            _ => None,
+        }
+    }
 }
 
 impl From<&str> for Track {
@@ -24,27 +81,159 @@ impl From<&str> for Track {
 
 impl From<Track> for String {
     fn from(track: Track) -> Self {
-        match track {
-            Track::Audio => "audio".to_string(),
-            Track::Video => "video".to_string(),
-            Track::Uninitialized => "uninitialized".to_string(),
+        track.as_str().to_string()
+    }
+}
+
+/// 一路媒体在 SETUP 阶段协商出的传输方式。
+#[derive(Debug, Clone)]
+pub enum TrackTransport {
+    Tcp {
+        rtp_channel: u8,
+        rtcp_channel: u8,
+    },
+    Udp {
+        client_rtp_port: u16,
+        client_rtcp_port: u16,
+        server_rtp_port: u16,
+        server_rtcp_port: u16,
+        rtp_socket: Arc<UdpSocket>,
+        rtcp_socket: Arc<UdpSocket>,
+    },
+}
+
+impl TrackTransport {
+    pub fn rtp_channel(&self) -> Option<u8> {
+        match self {
+            TrackTransport::Tcp { rtp_channel, .. } => Some(*rtp_channel),
+            TrackTransport::Udp { .. } => None,
+        }
+    }
+
+    /// TCP interleaved 的 RTCP channel；UDP 时为 None。
+    pub fn rtcp_channel(&self) -> Option<u8> {
+        match self {
+            TrackTransport::Tcp { rtcp_channel, .. } => Some(*rtcp_channel),
+            TrackTransport::Udp { .. } => None,
+        }
+    }
+
+    /// UDP 模式下客户端接收 RTCP 的端口。
+    pub fn client_rtcp_port(&self) -> Option<u16> {
+        match self {
+            TrackTransport::Udp { client_rtcp_port, .. } => Some(*client_rtcp_port),
+            TrackTransport::Tcp { .. } => None,
+        }
+    }
+
+    /// UDP 模式下服务端发送 RTCP 的 socket。
+    pub fn rtcp_socket(&self) -> Option<Arc<UdpSocket>> {
+        match self {
+            TrackTransport::Udp { rtcp_socket, .. } => Some(Arc::clone(rtcp_socket)),
+            TrackTransport::Tcp { .. } => None,
+        }
+    }
+
+    /// SETUP 200 OK 里的 Transport 头。
+    pub fn header(&self, ssrc: u32) -> String {
+        match self {
+            TrackTransport::Tcp {
+                rtp_channel,
+                rtcp_channel,
+            } => format!(
+                "RTP/AVP/TCP;unicast;interleaved={}-{};ssrc={}",
+                rtp_channel, rtcp_channel, ssrc
+            ),
+            TrackTransport::Udp {
+                client_rtp_port,
+                client_rtcp_port,
+                server_rtp_port,
+                server_rtcp_port,
+                ..
+            } => format!(
+                "RTP/AVP;unicast;client_port={}-{};server_port={}-{};ssrc={}",
+                client_rtp_port, client_rtcp_port, server_rtp_port, server_rtcp_port, ssrc
+            ),
         }
     }
 }
 
+/// PLAY / PAUSE / TEARDOWN 广播给所有发送任务的状态。
+///
+/// `closed` 和 `playing` 分开，是因为 PAUSE 之后还能再 PLAY，
+/// 而 TEARDOWN 之后发送任务必须永久退出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayState {
+    pub playing: bool,
+    pub closed: bool,
+}
+
+impl PlayState {
+    pub fn paused() -> Self {
+        Self {
+            playing: false,
+            closed: false,
+        }
+    }
+
+    pub fn playing() -> Self {
+        Self {
+            playing: true,
+            closed: false,
+        }
+    }
+
+    pub fn closed() -> Self {
+        Self {
+            playing: false,
+            closed: true,
+        }
+    }
+}
+
+impl Default for PlayState {
+    fn default() -> Self {
+        PlayState::paused()
+    }
+}
+
+/// 一条 track 的 RTCP 快照。
+pub struct RtcpTrack {
+    pub track: Track,
+    pub ssrc: u32,
+    pub clock_rate: u32,
+    pub stats: RtpStats,
+}
+
 pub struct Session<'a> {
-    session_name: &'a str,  // used for identifying the session.
-    pub session_id: String,     // used for setupting the session, not session id in sdp.
-    pub rtp_sinks: HashMap<String, Arc<Mutex<Box<dyn RtpSink>>>>, // used for sending the rtp packets. key is the track id.
-    fmtps: HashMap<String, Fmtp>, // used for setting the fmtp.
-    rtpmaps: HashMap<String, RtpMap>, // used for setting the rtpmap.
-    video_file: Option<Arc<String>>, // used for storing the video file.
-    audio_file: Option<Arc<String>>, // used for storing the audio file.
-    tx_play: Sender<bool>, // TODO: use async channel
+    /// 预留给未来的 SDP session 名，当前生成 SDP 时用固定值。
+    #[allow(dead_code)]
+    session_name: &'a str,
+    pub session_id: String,
+    /// 每路媒体的 RTP sink。key 是 track 名（video/audio）。
+    pub sinks: HashMap<String, Arc<Mutex<Box<dyn RtpSink>>>>,
+    audio_info: Option<AudioTrackInfo>,
+    fmtps: HashMap<String, Fmtp>,
+    /// 从视频 SPS VUI 解析出的真实帧率；没有 VUI 时用 25fps。
+    video_frame_rate: FrameRate,
+    video_file: Option<Arc<String>>,
+    audio_file: Option<Arc<String>>,
+    /// SETUP 时客户端请求的每个 track URL，PLAY 的 RTP-Info 要引用它们。
+    track_urls: HashMap<String, String>,
+    transports: HashMap<String, TrackTransport>,
+    pub peer_ip: IpAddr,
+    /// PLAY/PAUSE/TEARDOWN 状态，每个媒体发送任务订阅一份。
+    tx_play: watch::Sender<PlayState>,
 }
 
 impl<'a> Session<'a> {
-    pub fn new(session_name: &'a str, video_file: Option<Arc<String>>, audio_file: Option<Arc<String>>, tx_play: Sender<bool>) -> Self {
+    pub fn new(
+        session_name: &'a str,
+        video_file: Option<Arc<String>>,
+        audio_file: Option<Arc<String>>,
+        peer_ip: IpAddr,
+        tx_play: watch::Sender<PlayState>,
+    ) -> Self {
         const CHARSET: &[u8] = b"0123456789";
         const SESSION_LEN: usize = 10;
         use rand::Rng;
@@ -55,51 +244,91 @@ impl<'a> Session<'a> {
                 CHARSET[idx] as char
             })
             .collect();
+
         let mut session = Session {
             session_name,
             session_id,
-            rtp_sinks: HashMap::new(),
+            sinks: HashMap::new(),
+            audio_info: None,
             fmtps: HashMap::new(),
-            rtpmaps: HashMap::new(),
+            video_frame_rate: FrameRate::default(),
             video_file,
             audio_file,
+            track_urls: HashMap::new(),
+            transports: HashMap::new(),
+            peer_ip,
             tx_play,
         };
 
         session.add_fmtp(Track::Video);
-        
-        // let file = "./test.h264";
+
         let file = session.video_file.as_ref().unwrap().clone();
         let clock_rate = 90000;
-        let fps = 25;
-        let ssrc = 12345678;
+        let frame_rate = session.video_frame_rate;
         match session.fmtps.get(&String::from(Track::Video)).unwrap() {
             Fmtp::H264(fmtp) => {
-                let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH264::new(file, fmtp.payload_type as u8, clock_rate, fps, ssrc, true));
-                let rtp_sink_arc = Arc::new(Mutex::new(rtp_sink));
-                session.add_rtp_sink(Track::Video, Arc::clone(&rtp_sink_arc));
+                let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH264::new(
+                    file,
+                    fmtp.payload_type as u8,
+                    clock_rate,
+                    frame_rate,
+                    VIDEO_SSRC,
+                    true,
+                ));
+                session.add_sink(Track::Video, Arc::new(Mutex::new(rtp_sink)));
             }
             Fmtp::H265(fmtp) => {
-                let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH265::new(file, fmtp.payload_type as u8, clock_rate, fps, ssrc, true));
-                let rtp_sink_arc = Arc::new(Mutex::new(rtp_sink));
-                session.add_rtp_sink(Track::Video, Arc::clone(&rtp_sink_arc));
+                let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH265::new(
+                    file,
+                    fmtp.payload_type as u8,
+                    clock_rate,
+                    frame_rate,
+                    VIDEO_SSRC,
+                    true,
+                ));
+                session.add_sink(Track::Video, Arc::new(Mutex::new(rtp_sink)));
             }
-        };
+            Fmtp::Aac(_) => {}
+        }
+
+        if let Some(audio_file) = session.audio_file.clone() {
+            match open_audio_source(audio_file.as_ref(), true) {
+                Ok(source) => {
+                    let info = source.info().clone();
+                    log::info!(
+                        "audio track: {:?}, {} Hz, {} ch, payload={}",
+                        info.codec,
+                        info.clock_rate,
+                        info.channels,
+                        info.payload_type
+                    );
+                    let sink: Box<dyn RtpSink> = Box::new(RtpSinkAudio::new(source, AUDIO_SSRC));
+                    session.audio_info = Some(info);
+                    session.add_sink(Track::Audio, Arc::new(Mutex::new(sink)));
+                }
+                Err(error) => {
+                    log::error!("open audio file {} failed: {}", audio_file, error);
+                }
+            }
+        }
 
         session
     }
 
-    fn add_rtp_sink(&mut self, track: Track, rtp_sink: Arc<Mutex<Box<dyn RtpSink>>>) {
-        self.rtp_sinks.insert(String::from(track), rtp_sink);
+    fn add_sink(&mut self, track: Track, sink: Arc<Mutex<Box<dyn RtpSink>>>) {
+        self.sinks.insert(String::from(track), sink);
     }
 
-    pub fn get_rtp_sink(&mut self, track: Track) -> &mut Arc<Mutex<Box<dyn RtpSink>>> {
-        let rtpsink = self.rtp_sinks.get_mut(&String::from(track)).unwrap();
-        rtpsink
+    pub fn sink(&self, track: Track) -> Option<Arc<Mutex<Box<dyn RtpSink>>>> {
+        self.sinks.get(track.as_str()).cloned()
     }
-    
-    fn add_rtpmap(&mut self, track: Track) {
-        todo!()
+
+    pub fn audio_info(&self) -> Option<&AudioTrackInfo> {
+        self.audio_info.as_ref()
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.audio_info.is_some()
     }
 
     fn add_fmtp(&mut self, track: Track) {
@@ -107,58 +336,142 @@ impl<'a> Session<'a> {
             Track::Video => {
                 let video_file = self.video_file.clone().unwrap();
                 let mut file = File::open(video_file.as_ref()).unwrap();
-                if let ParameterSet::H264 { sps, pps } = parse::parse_h264(&mut file) {
-                    let mut h264_fmtp = H264Fmtp::default();
-                    h264_fmtp.payload_type = 96;
-                    h264_fmtp.packetization_mode = 1;
-                    h264_fmtp.profile_level_id = sps[1..4].to_vec();
-                    h264_fmtp.sps = sps;
-                    h264_fmtp.pps = pps;
+                if let parse::ParameterSet::H264 { sps, pps } = parse::parse_h264(&mut file) {
+                    match sps::parse_h264_sps(&sps) {
+                        Some(info) => {
+                            if let Some(fps) = info.fps {
+                                self.video_frame_rate = fps;
+                            } else {
+                                log::warn!(
+                                    "H.264 SPS has no VUI timing info, use {:.3} fps",
+                                    self.video_frame_rate.fps()
+                                );
+                            }
+                            log::info!(
+                                "H.264 SPS: profile={}, level={}, fps={:.3}",
+                                info.profile_idc,
+                                info.level_idc,
+                                self.video_frame_rate.fps()
+                            );
+                        }
+                        None => log::warn!("parse H.264 SPS failed"),
+                    }
+
+                    let h264_fmtp = H264Fmtp {
+                        payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
+                        packetization_mode: 1,
+                        profile_level_id: sps[1..4].to_vec(),
+                        sps,
+                        pps,
+                    };
                     self.fmtps.insert(String::from(track), Fmtp::H264(h264_fmtp));
-                }else if let ParameterSet::H265 { vps, sps, pps } = parse::parse_h265(&mut file) {
-                    let mut h265_fmtp = H265Fmtp::default();
-                    h265_fmtp.payload_type = 96;
-                    h265_fmtp.vps = vps;
-                    h265_fmtp.sps = sps;
-                    h265_fmtp.pps = pps;
+                } else if let parse::ParameterSet::H265 { vps, sps, pps } =
+                    parse::parse_h265(&mut file)
+                {
+                    let (profile_id, tier_flag, level_id) = match sps::parse_h265_sps(&sps) {
+                        Some(info) => {
+                            if let Some(fps) = info.fps {
+                                self.video_frame_rate = fps;
+                            } else {
+                                log::warn!(
+                                    "H.265 SPS has no VUI timing info, use {:.3} fps",
+                                    self.video_frame_rate.fps()
+                                );
+                            }
+                            log::info!(
+                                "H.265 SPS: profile={}, tier={}, level={}, fps={:.3}",
+                                info.profile_idc,
+                                info.tier_flag as u8,
+                                info.level_idc,
+                                self.video_frame_rate.fps()
+                            );
+                            (Some(info.profile_idc), Some(info.tier_flag), Some(info.level_idc))
+                        }
+                        None => {
+                            log::warn!("parse H.265 SPS failed");
+                            (None, None, None)
+                        }
+                    };
+
+                    let h265_fmtp = H265Fmtp {
+                        payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
+                        profile_id,
+                        tier_flag,
+                        level_id,
+                        vps,
+                        sps,
+                        pps,
+                    };
                     self.fmtps.insert(String::from(track), Fmtp::H265(h265_fmtp));
-                    
                 }
-            },
-            Track::Audio => {
-                todo!()
-            },
-            Track::Uninitialized => todo!(),
+            }
+            Track::Audio | Track::Uninitialized => {}
         }
     }
 
     pub fn generare_sdp(&self) -> SDP {
-        let encoding_name = match self.fmtps.get("video").unwrap() {
-            Fmtp::H264(_) => "H264",
-            Fmtp::H265(_) => "H265",
-        };
-        let mut rtpmap = RtpMap::default();
-        rtpmap.payload_type = RTP_PAYLOAD_TYPE_H26X as u16;
-        rtpmap.encoding_name = encoding_name.to_string(); 
-        rtpmap.clock_rate = 90000;
-        rtpmap.encoding_param = String::from("");
+        let mut medias = Vec::new();
 
-        let mut video_media_info = MediaInfo::default();
-        if self.rtp_sinks.contains_key("video") {
-            video_media_info.media_type = "video".to_string();
-            video_media_info.port = 4;
-            video_media_info.protocol = "RTP/AVP/TCP".to_string(); 
-            video_media_info.fmts.insert(0, 96);
-            video_media_info.bandwidth = None;
-            video_media_info.rtpmap = rtpmap;
-            video_media_info.fmtp = Some(self.fmtps.get("video").unwrap().clone());   
-            video_media_info.attribute = HashMap::new();
-            video_media_info.attribute.insert("control".to_string(), "track1".to_string());
+        if let Some(fmtp) = self.fmtps.get("video") {
+            let encoding_name = match fmtp {
+                Fmtp::H264(_) => "H264",
+                Fmtp::H265(_) => "H265",
+                Fmtp::Aac(_) => "MPEG4-GENERIC",
+            };
+            let rtpmap = RtpMap {
+                payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
+                encoding_name: encoding_name.to_string(),
+                clock_rate: 90000,
+                encoding_param: String::new(),
+            };
+
+            let mut attribute = HashMap::new();
+            attribute.insert("control".to_string(), "track1".to_string());
+            // RTSP 用 SETUP 协商端口，SDP 里写 0 即可。
+            let video_media_info = MediaInfo {
+                media_type: "video".to_string(),
+                port: 0,
+                protocol: "RTP/AVP".to_string(),
+                fmts: vec![RTP_PAYLOAD_TYPE_H26X],
+                bandwidth: None,
+                rtpmap,
+                fmtp: Some(fmtp.clone()),
+                attribute,
+            };
+            medias.push(video_media_info);
         }
-        
+
+        if let Some(info) = &self.audio_info {
+            let rtpmap = RtpMap {
+                payload_type: info.payload_type as u16,
+                encoding_name: info.codec.encoding_name().to_string(),
+                clock_rate: info.clock_rate,
+                encoding_param: if info.codec == AudioCodec::Aac {
+                    info.channels.to_string()
+                } else {
+                    String::new()
+                },
+            };
+
+            let mut attribute = HashMap::new();
+            attribute.insert("control".to_string(), "track2".to_string());
+            let audio_media_info = MediaInfo {
+                media_type: "audio".to_string(),
+                port: 0,
+                protocol: "RTP/AVP".to_string(),
+                fmts: vec![info.payload_type],
+                bandwidth: None,
+                rtpmap,
+                fmtp: info.fmtp.clone(),
+                attribute,
+            };
+            medias.push(audio_media_info);
+        }
+
         use std::time::{SystemTime, UNIX_EPOCH};
         let start = SystemTime::now();
-        let since_the_epoch = start.duration_since(UNIX_EPOCH)
+        let since_the_epoch = start
+            .duration_since(UNIX_EPOCH)
             .expect("Time went backwards");
         let session_id = since_the_epoch.as_secs();
         let session_id_str = session_id.to_string();
@@ -166,15 +479,147 @@ impl<'a> Session<'a> {
         attribute.insert("control".to_string(), "*".to_string());
 
         let address = "0.0.0.0";
-        SDP::new(session_id_str, address.to_string(), vec![video_media_info], Some(attribute))
+        SDP::new(session_id_str, address.to_string(), medias, Some(attribute))
+    }
+
+    /// 记录 SETUP 使用的 track URL。PLAY 响应里的 RTP-Info 必须引用它,
+    /// 否则客户端会按错误的 URL 匹配流。
+    pub fn set_track_url(&mut self, track: Track, url: String) {
+        self.track_urls.insert(String::from(track), url);
+    }
+
+    pub fn track_url(&self, track: Track) -> Option<&str> {
+        self.track_urls.get(track.as_str()).map(String::as_str)
+    }
+
+    pub fn set_transport(&mut self, track: Track, transport: TrackTransport) {
+        self.transports.insert(String::from(track), transport);
+    }
+
+    pub fn transport(&self, track: Track) -> Option<TrackTransport> {
+        self.transports.get(track.as_str()).cloned()
+    }
+
+    pub fn ssrc(&self, track: Track) -> u32 {
+        match track {
+            Track::Audio => AUDIO_SSRC,
+            _ => VIDEO_SSRC,
+        }
     }
 
     pub fn play(&self) {
-        self.tx_play.send(true).unwrap();
+        let _ = self.tx_play.send_replace(PlayState::playing());
+    }
+
+    /// PAUSE：停发但保留 sink 和 transport，之后可以再 PLAY。
+    pub fn pause(&self) {
+        let _ = self.tx_play.send_replace(PlayState::paused());
     }
 
     pub fn teardown(&self) {
-        self.tx_play.send(false).unwrap();
+        let _ = self.tx_play.send_replace(PlayState::closed());
     }
 
+    pub fn play_state(&self) -> PlayState {
+        *self.tx_play.borrow()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<PlayState> {
+        self.tx_play.subscribe()
+    }
+
+    /// 生成 RTCP 所需的每 track 统计快照。
+    ///
+    /// 音频的时钟频率来自 ADTS 头（或 G.711 的 8000），不是写死的。
+    pub fn rtcp_tracks(&self) -> Vec<RtcpTrack> {
+        let mut tracks = Vec::new();
+
+        for track in [Track::Video, Track::Audio] {
+            let Some(sink) = self.sinks.get(track.as_str()) else {
+                continue;
+            };
+            if let Ok(sink) = sink.lock() {
+                tracks.push(RtcpTrack {
+                    track,
+                    ssrc: sink.ssrc(),
+                    clock_rate: sink.clock_rate(),
+                    stats: sink.stats(),
+                });
+            }
+        }
+
+        tracks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造一个不依赖媒体文件的 Session，用于验证 PLAY/PAUSE 状态机。
+    fn session() -> (Session<'static>, watch::Receiver<PlayState>) {
+        let (tx_play, rx) = watch::channel(PlayState::default());
+        let session = Session {
+            session_name: "test",
+            session_id: "1234567890".to_string(),
+            sinks: HashMap::new(),
+            audio_info: None,
+            fmtps: HashMap::new(),
+            video_frame_rate: FrameRate::default(),
+            video_file: None,
+            audio_file: None,
+            track_urls: HashMap::new(),
+            transports: HashMap::new(),
+            peer_ip: "127.0.0.1".parse().unwrap(),
+            tx_play,
+        };
+        (session, rx)
+    }
+
+    #[test]
+    fn pause_keeps_stream_reusable_and_teardown_closes_it() {
+        let (session, mut rx) = session();
+
+        assert!(!session.play_state().playing);
+
+        session.play();
+        assert_eq!(*rx.borrow_and_update(), PlayState::playing());
+
+        session.pause();
+        let paused = *rx.borrow_and_update();
+        assert!(!paused.playing);
+        assert!(!paused.closed);
+
+        // PAUSE 之后还能再 PLAY
+        session.play();
+        assert!(*rx.borrow_and_update() == PlayState::playing());
+
+        session.teardown();
+        let closed = *rx.borrow_and_update();
+        assert!(closed.closed);
+        assert!(!closed.playing);
+    }
+
+    #[test]
+    fn empty_session_has_no_rtcp_tracks() {
+        let (session, _rx) = session();
+        assert!(session.rtcp_tracks().is_empty());
+    }
+
+    #[test]
+    fn track_from_url_matches_last_segment_only() {
+        assert_eq!(Track::from_url("track1"), Some(Track::Video));
+        assert_eq!(Track::from_url("/live/track1"), Some(Track::Video));
+        assert_eq!(Track::from_url("/live/video"), Some(Track::Video));
+        assert_eq!(
+            Track::from_url("rtsp://host:5544/live/track2?x=1"),
+            Some(Track::Audio)
+        );
+        assert_eq!(Track::from_url("/live/audio/"), Some(Track::Audio));
+        // mountpoint 里出现 audio 不再误判
+        assert_eq!(Track::from_url("/audiofile/track1"), Some(Track::Video));
+        assert_eq!(Track::from_url("/audiofile"), None);
+        assert_eq!(Track::from_url("/live"), None);
+        assert_eq!(Track::from_url(""), None);
+    }
 }

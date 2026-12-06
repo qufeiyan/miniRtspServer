@@ -123,7 +123,7 @@ impl AuthHeaderGenerator for BasicAuthenticator {
 pub struct DigestAuthenticator {
     realm: String,
     nonce: String,
-    opaque: String,
+    // opaque: String,
     pub stale: bool,   // nonce 是否过期
     algorithm: String, // 目前只支持 MD5
 }
@@ -133,7 +133,7 @@ impl DigestAuthenticator {
         Self {
             realm: realm.to_string(),
             nonce: nonce.unwrap_or(generate_nonce()), // 生成随机 nonce, 也可以从配置中读取
-            opaque: "".to_string(),
+            // opaque: "".to_string(),
             stale: false, // 默认不过期, 修改 nonce 时设置为 true.
             algorithm: "MD5".to_string(),
         }
@@ -175,8 +175,10 @@ mod tests {
         let auth_params = parse_digest_header(auth_header).unwrap();
         println!("auth_params: {:#?}", auth_params);
         assert_eq!(auth_params.get("username").unwrap(), "admin");
-        assert_eq!(auth_params.get("nonce").unwrap(), "abc123");
-        assert_eq!(auth_params.get("uri").unwrap(), "rtsp://example.com/stream");
-        assert_eq!(auth_params.get("response").unwrap(), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(auth_params.get("realm").unwrap(), "rust rtsp-server");
+        assert_eq!(auth_params.get("nonce").unwrap(), "c4119e8b076a09c3");
+        assert_eq!(auth_params.get("uri").unwrap(), "rtsp://192.168.3.27:5544/track1");
+        assert_eq!(auth_params.get("response").unwrap(), "73dbd1c2c166a45b27f04345770cc3f7");
+        assert_eq!(auth_params.get("algorithm").unwrap(), "MD5");
     }
 }

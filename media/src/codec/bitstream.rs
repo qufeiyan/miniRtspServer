@@ -56,8 +56,8 @@ impl BitStream {
         let ue: u32 = self.read_ue();
         println!("ue: {}", ue);
         let negative = if ue & 0x1 == 1 {1} else {-1};
-        let res = (ue as i64 + 1 >> 1) as i32 * negative;
-        res    
+        
+        ((ue as i64 + 1) >> 1) as i32 * negative    
     }
 }
 

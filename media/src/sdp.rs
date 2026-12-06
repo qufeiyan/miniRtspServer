@@ -7,7 +7,7 @@ pub struct Bandwidth{
     value: u16, 
 }
 
-impl<'a> From<Bandwidth> for String {
+impl From<Bandwidth> for String {
     fn from(bandwidth: Bandwidth) -> String {
         format!("{}:{}\r\n", bandwidth.modifier, bandwidth.value)
     }
@@ -36,7 +36,7 @@ pub struct RtpMap {
     pub encoding_param: String,
 }
 
-impl<'a> From<RtpMap> for String {
+impl From<RtpMap> for String {
     fn from(rtp_map: RtpMap) -> Self {
         let mut res = format!(
             "{} {}/{}",
@@ -45,7 +45,7 @@ impl<'a> From<RtpMap> for String {
             rtp_map.clock_rate
         );
         
-        if rtp_map.encoding_param != "" {
+        if !rtp_map.encoding_param.is_empty() {
             res = format!("{}/{}", res, rtp_map.encoding_param);
         }
         
@@ -65,16 +65,33 @@ pub struct H264Fmtp {
 #[derive(Debug, Clone, Default)]
 pub struct H265Fmtp {
     pub payload_type: u16,
+    /// RFC 7798 的 profile-id / tier-flag / level-id，来自 SPS 的 profile_tier_level。
+    pub profile_id: Option<u8>,
+    pub tier_flag: Option<bool>,
+    pub level_id: Option<u8>,
     pub vps: Vec<u8>,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
 }
 
-impl<'a> From<H264Fmtp> for String {
+/// RFC 3640 AAC-hbr 的 fmtp 参数。
+#[derive(Debug, Clone, Default)]
+pub struct AacFmtp {
+    pub payload_type: u16,
+    pub stream_type: u8,
+    pub profile_level_id: u8,
+    pub mode: String,
+    pub size_length: u8,
+    pub index_length: u8,
+    pub index_delta_length: u8,
+    /// AudioSpecificConfig，SDP 里用 base64 表示。
+    pub config: Vec<u8>,
+}
+
+impl From<H264Fmtp> for String {
     fn from(fmtp: H264Fmtp) -> Self {
         let profile_level_id_str = fmtp.profile_level_id
             .iter().map(|byte| format!("{:02x}", byte)).collect::<Vec<String>>().join("");
-        println!("{}", profile_level_id_str);
 
         let sps_str = general_purpose::STANDARD.encode(&fmtp.sps);
         let pps_str = general_purpose::STANDARD.encode(&fmtp.pps);
@@ -88,18 +105,45 @@ impl<'a> From<H264Fmtp> for String {
     }
 }
 
-impl<'a> From<H265Fmtp> for String {
+impl From<H265Fmtp> for String {
     fn from(fmtp: H265Fmtp) -> Self {
         let sps_str = general_purpose::STANDARD.encode(&fmtp.sps);
         let pps_str = general_purpose::STANDARD.encode(&fmtp.pps);
         let vps_str = general_purpose::STANDARD.encode(&fmtp.vps);
 
-        let h265_fmtp = format!(
-            "{} sprop-vps={}; sprop-sps={}; sprop-pps={}",
-            fmtp.payload_type, vps_str, sps_str, pps_str
-        );
+        let mut params = Vec::new();
+        if let (Some(profile_id), Some(tier_flag), Some(level_id)) =
+            (fmtp.profile_id, fmtp.tier_flag, fmtp.level_id)
+        {
+            params.push(format!("profile-id={profile_id}"));
+            params.push(format!("tier-flag={}", tier_flag as u8));
+            params.push(format!("level-id={level_id}"));
+        }
+        params.push(format!("sprop-vps={vps_str}"));
+        params.push(format!("sprop-sps={sps_str}"));
+        params.push(format!("sprop-pps={pps_str}"));
+
+        let h265_fmtp = format!("{} {}", fmtp.payload_type, params.join("; "));
 
         format!("{}\r\n", h265_fmtp)
+    }
+}
+
+impl From<AacFmtp> for String {
+    fn from(fmtp: AacFmtp) -> Self {
+        let config = general_purpose::STANDARD.encode(&fmtp.config);
+        let aac_fmtp = format!(
+            "{} streamtype={}; profile-level-id={}; mode={}; sizelength={}; indexlength={}; indexdeltalength={}; config={}",
+            fmtp.payload_type,
+            fmtp.stream_type,
+            fmtp.profile_level_id,
+            fmtp.mode,
+            fmtp.size_length,
+            fmtp.index_length,
+            fmtp.index_delta_length,
+            config
+        );
+        format!("{}\r\n", aac_fmtp)
     }
 }
 
@@ -107,6 +151,7 @@ impl<'a> From<H265Fmtp> for String {
 pub enum Fmtp {
     H264(H264Fmtp),
     H265(H265Fmtp),
+    Aac(AacFmtp),
     // Mpeg4(Mpeg4Fmtp),
 }
 
@@ -122,7 +167,7 @@ pub struct MediaInfo {
     pub attribute: HashMap<String, String>,  // other attribute.
 }
 
-impl<'a> From<MediaInfo> for String {
+impl From<MediaInfo> for String {
     fn from(media_info: MediaInfo) -> Self {
         let fmts: String = media_info
             .fmts
@@ -151,6 +196,7 @@ impl<'a> From<MediaInfo> for String {
             let fmtp_string: String = match fmtp {
                 Fmtp::H264(h264_fmtp) => h264_fmtp.into(),
                 Fmtp::H265(h265_fmtp) => h265_fmtp.into(),
+                Fmtp::Aac(aac_fmtp) => aac_fmtp.into(),
             };
             res = format!("{}a=fmtp:{}", res, fmtp_string);
         }
@@ -177,7 +223,7 @@ pub struct SDP {
     attribute: HashMap<String, String>,  
 }
 
-impl<'a> From<SDP> for String {
+impl From<SDP> for String {
     fn from(sdp: SDP) -> String {
         let mut res: String = format!(
             "v={}\r\no={}\r\ns={}\r\nc={}\r\nt={}\r\n",
@@ -198,61 +244,63 @@ impl<'a> From<SDP> for String {
 
 impl SDP {
     pub fn new(session_id: String, ip: String, media_info: Vec<MediaInfo>, attribute: Option<HashMap<String, String>>) -> Self {
-        let mut sdp = SDP::default();
-        sdp.version = 0;
         let owner = "-";
-        sdp.origin = format!("{owner} {} {} IN IP4 {}", session_id, 0, ip);
-        sdp.session_name = "seminar".to_string();
-        sdp.connection = format!("IN IP4 {}", ip);
-        
-        // unlimited time.
-        sdp.time = format!("{} {}", 0, 0);
-
-        // media_info
-        sdp.medias = media_info;
-        sdp.attribute = attribute.unwrap_or_default();         
-
-        sdp
+        SDP {
+            version: 0,
+            origin: format!("{owner} {} {} IN IP4 {}", session_id, 0, ip),
+            session_name: "seminar".to_string(),
+            connection: format!("IN IP4 {}", ip),
+            // unlimited time.
+            time: format!("{} {}", 0, 0),
+            // media_info
+            medias: media_info,
+            attribute: attribute.unwrap_or_default(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests{
     use std::collections::HashMap;
-    use crate::session::H264Fmtp;
-    use crate::session::MediaInfo;
+    use super::H264Fmtp;
+    use super::MediaInfo;
     use super::SDP;
     use super::RtpMap;
     use super::Fmtp;
 
     #[test]
     fn test_generate_sdp() {
-        let mut rtpmap = RtpMap::default();
-        rtpmap.payload_type = 96;
-        rtpmap.encoding_name = "H264".to_string(); 
-        rtpmap.clock_rate = 90000;
-        rtpmap.encoding_param = String::from("");
+        let rtpmap = RtpMap {
+            payload_type: 96,
+            encoding_name: "H264".to_string(),
+            clock_rate: 90000,
+            encoding_param: String::from(""),
+        };
 
-        let mut fmtp: H264Fmtp = H264Fmtp::default();
-        fmtp.payload_type = 96;
-        fmtp.packetization_mode = 1;
-        fmtp.profile_level_id = vec![0x10, 0x42, 0x30];
+        let fmtp: H264Fmtp = H264Fmtp {
+            payload_type: 96,
+            packetization_mode: 1,
+            profile_level_id: vec![0x10, 0x42, 0x30],
+            ..Default::default()
+        };
 
-        let mut media_info = MediaInfo::default();
-        media_info.media_type = "video".to_string();
-        media_info.port = 2007;
-        media_info.protocol = "RTP/AVP".to_string(); 
-        media_info.fmts.insert(0, 96);
-        media_info.bandwidth = None;
-        media_info.rtpmap = rtpmap;
-        media_info.fmtp = Some(Fmtp::H264(fmtp));
-        media_info.attribute = HashMap::new();
-        media_info.attribute.insert("control".to_string(), "track0".to_string());
+        let mut attribute = HashMap::new();
+        attribute.insert("control".to_string(), "track0".to_string());
+        let media_info = MediaInfo {
+            media_type: "video".to_string(),
+            port: 2007,
+            protocol: "RTP/AVP".to_string(),
+            fmts: vec![96],
+            bandwidth: None,
+            rtpmap,
+            fmtp: Some(Fmtp::H264(fmtp)),
+            attribute,
+        };
 
         let sdp = SDP::new("123455556".to_string(), "10.15.112.58".to_string(), vec![media_info], None);
         // println!("sdp: {}", String::from(sdp));
 
-        let target = "v=0\r\no=rust-rtsp-server 123455556 0 IN IP4 10.15.112.58\r\ns=seminar\r\nc=IN IP4 10.15.112.58\r\nt=0 0\r\nm=video 2007 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=104230\r\n";
+        let target = "v=0\r\no=- 123455556 0 IN IP4 10.15.112.58\r\ns=seminar\r\nc=IN IP4 10.15.112.58\r\nt=0 0\r\nm=video 2007 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1; profile-level-id=104230; sprop-parameter-sets=,\r\na=control:track0\r\n";
         assert_eq!(String::from(sdp), target);
     }
 }

@@ -1,10 +1,13 @@
 use linked_hash_map::LinkedHashMap;
 use crate::{auth::{self, AuthHeaderGenerator}, connection::Connection, handler::TeardownHandler, request::{self, RtspRequest}, response::RtspResponse};
-use crate::handler::{DescribeHandler, Handler, OptionsHandler, PlayHandler, SetupHandler};
+use crate::handler::{
+    DescribeHandler, Handler, NotSupportedHandler, OptionsHandler, PauseHandler, PlayHandler,
+    SetupHandler,
+};
 pub struct Router;
 
 impl Router {
-    fn get_handler<'a>(method: &request::Method, connect: &'a Connection) -> Box<dyn Handler + 'a> {
+    fn get_handler<'a>(method: &request::Method, connect: &'a Connection) -> Box<dyn Handler + Send + 'a> {
         match method {
             request::Method::Options => Box::new(OptionsHandler {}),
             request::Method::Describe => {
@@ -23,13 +26,15 @@ impl Router {
                 let session = connect.get_session(); 
                 Box::new(TeardownHandler::new(session))
             },
-            request::Method::Announce => todo!(),
-            request::Method::Pause => todo!(),
-            request::Method::Uninitialized => todo!(),
+            request::Method::Pause => Box::new(PauseHandler::new(connect.get_session())),
+            // 不支持的方法返回 501，避免 todo!() 直接把连接任务打崩。
+            request::Method::Announce | request::Method::Uninitialized => {
+                Box::new(NotSupportedHandler)
+            }
         }
     }
 
-    fn unauthorized(req: &RtspRequest, mut auth: impl AuthHeaderGenerator) -> RtspResponse {
+    fn unauthorized(req: &RtspRequest, mut auth: impl AuthHeaderGenerator) -> RtspResponse<'_> {
         let mut headers: LinkedHashMap<&str, String> = LinkedHashMap::new();
         let seq = req.headers.get("CSeq").unwrap();
         headers.insert("CSeq", seq.to_string());
@@ -37,7 +42,7 @@ impl Router {
         RtspResponse::new("401", Some(headers), None)
     }
 
-    pub fn route(req: RtspRequest, connect: &Connection ) -> () {
+    pub async fn route(req: RtspRequest, connect: &Connection<'_> ) -> () {
         let mut handler = Router::get_handler(&req.method, connect);
         let username = "admin";
         let password = "123456";
@@ -70,14 +75,19 @@ impl Router {
             // let auth = auth::BasicAuthenticator::new("rust rtsp-server");
             let auth = auth::DigestAuthenticator::new("rust rtsp-server", None);
             let resp = Router::unauthorized(&req, auth);
-            let mut stream = connect.get_stream();
-            let _ = resp.send_response(&mut stream);
+            let writer = connect.writer();
+            let _ = resp.send_response(&mut *writer.lock().await).await;
             return ;
         }
 
-        let mut stream = connect.get_stream(); 
         let resp: RtspResponse = handler.handle(&req);
         log::debug!("resp: {:#?}", resp);
-        let _ = resp.send_response(&mut stream);
+        let writer = connect.writer();
+        let _ = resp.send_response(&mut *writer.lock().await).await;
+
+        // PLAY 响应先写出去, 再启动 RTP 推流, 避免 RTP 抢在响应前面
+        if matches!(&req.method, request::Method::Play) {
+            connect.get_session().lock().unwrap().play();
+        }
     }
 }

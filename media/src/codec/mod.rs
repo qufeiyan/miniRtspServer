@@ -1,5 +1,7 @@
+pub mod au;
 pub mod bitstream;
 pub mod parse;
+pub mod sps;
  
 
 #[cfg(test)]
@@ -33,6 +35,7 @@ mod tests {
         assert_eq!(bs.read_byte(), 0x30);
         assert_eq!(bs.read_ue(), 0x5);
 
-        assert_eq!(bs.read_se(), -5);
+        // 剩余比特解析出 ue=12, 按 se = (-1)^(k+1) * ceil(k/2) 得到 -6
+        assert_eq!(bs.read_se(), -6);
     }
 }

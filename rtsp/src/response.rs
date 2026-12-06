@@ -1,5 +1,6 @@
-use std::io::{Result, Write};
+use std::io::Result;
 use linked_hash_map::LinkedHashMap;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct RtspResponse<'a> {
@@ -13,9 +14,9 @@ pub struct RtspResponse<'a> {
 impl<'a> Default for RtspResponse<'a> {
     fn default() -> Self{
         Self {
-            version: "RTSP/1.0".into(),
-            status_code: "200".into(),
-            status_text: "OK".into(),
+            version: "RTSP/1.0",
+            status_code: "200",
+            status_text: "OK",
             headers: None,
             body: None,
         }
@@ -27,7 +28,7 @@ impl<'a> From<RtspResponse<'a>> for String {
         let res1 = res.clone();
         match res.body {
             Some(s) => {
-                return format!(
+                format!(
                     "{} {} {}\r\n{}Content-Length: {}\r\n\r\n{}",
                     &res1.version(),
                     &res1.status_code(),
@@ -35,7 +36,7 @@ impl<'a> From<RtspResponse<'a>> for String {
                     &res1.headers(),
                     &s.len(),
                     &res1.body()
-                );
+                )
             }
             None => {
                 format!(
@@ -58,7 +59,7 @@ impl<'a> RtspResponse<'a> {
     ) -> RtspResponse<'a> {
         let mut response: RtspResponse<'a> = RtspResponse::default();
         if status_code != "200" {
-            response.status_code = status_code.into();
+            response.status_code = status_code;
         }
         response.headers = match &headers {
             Some(_h) => headers,
@@ -68,23 +69,24 @@ impl<'a> RtspResponse<'a> {
         };
 
         response.status_text = match response.status_code {
-            "200" => "OK".into(),
-            "400" => "Bad Request".into(),
-            "401" => "Unauthorized".into(),
-            "404" => "Not Found".into(),
-            "500" => "Internal Server Error".into(),
-            _ => "Not Found".into(),
+            "200" => "OK",
+            "400" => "Bad Request",
+            "401" => "Unauthorized",
+            "404" => "Not Found",
+            "461" => "Unsupported Transport",
+            "500" => "Internal Server Error",
+            "501" => "Not Implemented",
+            _ => "Not Found",
         };
         response.body = body;
         response
     }
 
-    pub fn send_response(&self, write_stream: &mut impl Write) -> Result<()> {
+    pub async fn send_response(&self, write: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         let res = self.clone();
         let response_string: String = res.into();
         // log::warn!("res: {:#?}", response_string);
-
-        let _ = write!(write_stream, "{}", response_string);
+        write.write_all(response_string.as_bytes()).await?;
         Ok(())
     }
 
@@ -151,6 +153,12 @@ mod tests {
             body: Some("xxxx".into()),
         };
         assert_eq!(response_actual, response_expected);
+    }
+
+    #[test]
+    fn unsupported_method_maps_to_501() {
+        let response = RtspResponse::new("501", None, None);
+        assert_eq!(response.status_text(), "Not Implemented");
     }
 
     #[test]
