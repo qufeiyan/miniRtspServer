@@ -4,58 +4,95 @@
 ![prs](https://img.shields.io/badge/PRs-welcome-brightgreen)
 ![poweredby](https://img.shields.io/badge/powered%20by-qufeiyan-red)
 
-`miniRtspServer` 是一个使用 Rust 语言编写的轻量级 RTSP（Real Time Streaming Protocol）服务器。它旨在为实时流媒体应用提供高效、稳定且易于集成的解决方案。
+`miniRtspServer` 是一个使用 Rust 编写的轻量级 RTSP 服务器。它读取本地
+H.264/H.265 视频和音频文件，通过 RTP/RTCP 推送给 RTSP 客户端，适合局域网
+调试、嵌入式演示和流媒体协议学习。
 
 ## 特性
 
-- **轻量级设计**：对系统资源的占用极低，能够在资源受限的环境中稳定运行，如嵌入式设备。
-- **高性能**：借助 Rust 的高效内存管理和并发模型，能够快速处理大量的 RTSP 请求，确保实时流的低延迟传输。
-- **安全性**：Rust 的内存安全特性从根本上避免了许多常见的安全漏洞，如缓冲区溢出和悬空指针问题。
-- **易于集成**：提供了简洁的 API 接口，方便开发者将其集成到自己的项目中。
+- **视频**：H.264/H.265，Annex-B 流式解析，支持单 NAL 与 FU-A/FU 分片。
+- **音频**：G.711 A-law/µ-law；AAC（ADTS 输入、AAC-hbr 打包）。WAV、裸 PCM
+  会增量解码并转成 G.711。
+- **传输**：TCP interleaved RTP/RTCP，或 UDP RTP + RTCP。
+- **控制**：OPTIONS / DESCRIBE / SETUP / PLAY / PAUSE / TEARDOWN，Basic 与
+  Digest 认证，Session 校验与空闲超时。
+- **流式 I/O**：媒体文件按块读取，内存不随文件大小增长；支持循环播放。
+- **可运维**：`--user/--password/--realm/--port/--bind/--timeout` 等命令行
+  参数，Ctrl-C / SIGTERM 优雅关闭并发送 RTCP BYE。
 
 ## 安装
 
-### 前提条件
-确保你已经安装了 Rust 开发环境。如果尚未安装，可以从 [Rust 官方网站](https://www.rust-lang.org/tools/install) 下载并安装。
+确保已安装 Rust 开发环境，然后：
 
-### 克隆仓库
 ```bash
 git clone https://github.com/qufeiyan/miniRtspServer.git
 cd miniRtspServer
-```
-
-### 构建项目
-```bash
-cargo build --release
+cargo build --release --workspace
 ```
 
 ## 使用方法
 
-### 启动服务器
-构建完成后，你可以使用以下命令启动 `miniRtspServer`：
+```text
+miniRtspServer [video_file] [audio_file] [options]
+
+  --port <port>         监听端口（默认 5544）
+  --bind <ip>           监听地址（默认用默认路由探测）
+  --user <name>         认证用户名（默认 admin）
+  --password <secret>   认证密码（默认 123456）
+  --realm <realm>       Digest realm（默认 "rust rtsp-server"）
+  --video <path>        视频文件
+  --audio <path>        音频文件
+  --timeout <secs>      会话空闲超时（默认 60）
+  --help                显示帮助
+```
+
+示例：
+
 ```bash
-./target/release/miniRtspServer
+# 位置参数：视频 + 音频
+./target/release/miniRtspServer test.h265 test.aac --bind 0.0.0.0 --port 5544
+
+# 也可以只用命名参数
+./target/release/miniRtspServer \
+    --video test.h264 --audio test.wav \
+    --user admin --password 123456 \
+    --bind 127.0.0.1 --port 8554
+
+# TCP / UDP 播放
+ffplay -rtsp_transport tcp "rtsp://admin:123456@127.0.0.1:5544/live"
+ffplay -rtsp_transport udp "rtsp://admin:123456@127.0.0.1:5544/live"
 ```
 
-### ~~自定义配置~~
-~~你可以通过修改配置文件或命令行参数来定制服务器的行为。例如，指定监听端口、日志级别等。~~
+说明：
 
-### 集成到其他项目
-如果你想将 `miniRtspServer` 集成到自己的 Rust 项目中，可以在 `Cargo.toml` 文件中添加以下依赖：
-```toml
-[dependencies]
-miniRtspServer = { git = "https://github.com/qufeiyan/miniRtspServer.git" }
+- 不传视频路径时默认使用 `$HOME/coder/rust/miniRtspServer/test.h265`（home
+  目录下的绝对路径，不是当前目录）。
+- 不传 `--bind` 时通过 UDP `connect("8.8.8.8:80")` 探测本机出口 IP；离线或
+  容器环境请显式使用 `--bind 0.0.0.0`。
+- `.pcm`/`.raw` 固定按 8kHz、单声道、16-bit little-endian 解释，其他采样率
+  会变速，需要先自行转换。
+- 支持的音频扩展名：`.aac`/`.adts`、`.wav`、`.pcm`/`.raw`、`.alaw`/
+  `.g711a`/`.pcma`、`.ulaw`/`.g711u`/`.pcmu`；无扩展名时按文件头判断
+  WAV 或 16-bit PCM。
+
+## 集成到其他项目
+
+当前 crate 只有二进制 target，没有 lib target，因此不存在
+`miniRtspServer::start_server()` 这样的库 API。推荐把它作为独立进程启动，
+客户端通过 RTSP 地址接入；如果需要在 Rust 进程内嵌，需要先新增 lib target
+并自行封装启动/停止接口。
+
+## 测试
+
+```bash
+cargo test --workspace
 ```
 
-然后在代码中引入并使用：
-```rust
-extern crate miniRtspServer;
+当前基线：`media` 69 个测试、`rtsp` 23 个测试，根包 0 个（入口与 accept
+循环靠端到端验证）。
 
-fn main() {
-    // 初始化并启动服务器
-    miniRtspServer::start_server();
-}
-```
+更详细的实现解析见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，Tokio
+用法教程见 [docs/tokio-guide.html](docs/tokio-guide.html)。
 
 ## 贡献
 
@@ -91,5 +128,7 @@ git push origin my-feature-branch
 感谢你的关注和支持！
 
 ## 参考
-- [Real Time Streaming Protocol (RTSP)(rfc2326)](https://www.rfc-editor.org/rfc/rfc2326#page-63)
-- [RTP Payload Format for H.264 Video]( https://www.rfc-editor.org/rfc/rfc3984)
+
+- [Real Time Streaming Protocol (RTSP)(rfc2326)](https://www.rfc-editor.org/rfc/rfc2326)
+- [RTP: A Transport Protocol for Real-Time Applications (RFC 3550)](https://www.rfc-editor.org/rfc/rfc3550)
+- [RTP Payload Format for H.264 Video (RFC 6184)](https://www.rfc-editor.org/rfc/rfc6184)

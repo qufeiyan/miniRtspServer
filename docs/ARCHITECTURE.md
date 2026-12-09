@@ -304,6 +304,9 @@ tokio::spawn(async move {
   其中 1400 是保守的 payload 上限：以太网 MTU 1500 − IPv4 头 20 − UDP 头 8
   = 1472，再减 RTP 头 12 后理论上限 1460，取 1400 留 60 字节给 IP 选项、
   PPPoE/VPN 等封装；它不是路径 MTU 探测结果；
+- `send_rtp` 对超过 `RTP_MAX_PACKET_SIZE`（1412B）的包返回 `InvalidData`；
+  `InterleavedOutput` 用 `u16::try_from` 检查长度，避免 16 位长度字段静默截断。
+  这两道检查让 354KiB 成为硬上界，而不只是打包器的约定；
 - 帧之间天然不会交错；channel 满时 `send` 背压，挡住过快的生产者；
 - 没有跨任务锁，RTSP 响应和 RTP 只按投递顺序（FIFO）写，不再互相等锁；
 - writer 任务因写失败退出后，所有 `send` 立刻拿到 `BrokenPipe`，发送任务停止。
@@ -379,8 +382,9 @@ listener.accept()
 - 生成 session id（10 位数字）。
 
 注意：**参数集解析和音频源是在连接建立时完成的，不是在 PLAY 时。**
-任何一步失败（文件不存在、没有参数集）都返回 `io::Result::Err`，accept 循环
-只记录日志并断开这条连接，不再 `unwrap()` panic 整个进程。
+视频文件打不开或找不到参数集会返回 `io::Result::Err`，accept 循环只记录日志
+并断开这条连接，不再 `unwrap()` panic 整个进程；音频文件打不开则只记录错误，
+该连接继续以“仅视频”模式工作。
 
 视频流全程只保留一个读缓冲：`NaluIterator` 每次从 `tokio::fs::File` 读一块，
 在缓冲里拼出完整 NALU 后就交给上层；NALU 可以跨多次 `read`，长度不受块大小
@@ -760,7 +764,7 @@ RTP packet（单个 NAL 或 FU 分片）
   ▼
 裸 RTP 包
   │  send_rtp
-  ├─ TCP：InterleavedOutput 加 `$` 头，一次 write_all
+  ├─ TCP：InterleavedOutput 每个包加 `$` 头，单独入队，writer 一次 write_all
   └─ UDP：PacketBuffer 逐包 send_to
 ```
 
@@ -1239,7 +1243,7 @@ frame_duration = samples_per_frame / clock_rate
 
 ```rust
 let frame = source.next_frame()?;
-let max_data = 1400 - au_header_len;
+let max_data = RTP_MAX_PAYLOAD_SIZE.saturating_sub(au_header_len);
 
 loop {
     // 每个 RTP 包都带 AU header（AAC）
@@ -1310,6 +1314,10 @@ pkt2: seq=2 ts=0     payload=[00 10 5D C0][208B]  marker=1
    priming、文件前导静音等），每次循环都会重放这段静音，表现为循环瞬间的
    「卡一下」（`test.aac` 前 9 帧 RMS≈1.4，约 209ms）。这不是丢帧或停流，而是
    源文件内容；属于正常现象，不做跳过处理。
+
+7. **裸 PCM 格式固定**
+   `.pcm`/`.raw` 固定按 8kHz、单声道、16-bit little-endian 解释，没有
+   `--pcm-rate/--pcm-channels` 配置；采样率或声道数不匹配时会变速或产生噪声。
 
 ---
 
@@ -1394,21 +1402,27 @@ pub trait RtpOutput {
 
 ```rust
 TrackTransport::Tcp { .. } => {
-    let mut buf = Vec::new();
-    let mut out = InterleavedOutput::new(channel, &mut buf);
     for packet in packets.packets() {
-        out.write_packet(packet)?;
+        if packet.len() > RTP_MAX_PACKET_SIZE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, ...));
+        }
+        let mut buf = Vec::with_capacity(packet.len() + 4);
+        {
+            let mut out = InterleavedOutput::new(channel, &mut buf);
+            out.write_packet(packet)?;   // 拼一条完整的 $ 帧
+        }
+        writer.send(buf).await?;         // 一个 RTP 包 = 一条 channel 消息
     }
-    writer.send(buf).await?;   // 投递给专职 writer 任务
 }
 ```
 
-`buf` 可能包含：
+`buf` 始终只包含**一个 RTP 包**的 interleaved 帧：
 
-- 一个视频 AU 的所有 RTP 包；
-- 一个音频帧的所有 RTP 包（AAC 分片时多个）。
+- 视频 AU 有 N 个 RTP 包，就投递 N 次；
+- AAC 分片同理，每个分片单独投递一次。
 
-整个 `buf` 作为一条 channel 消息，由 writer 任务一次 `write_all` 写完。
+这样队列容量 256 对应的是 256 个包，而不是 256 个 AU；writer 仍对每条消息
+调用一次 `write_all`，保证 `$` 帧不会被其它写者拆开。
 
 反方向也要处理：客户端在 TCP 模式下会插播 `$` 帧（典型是 RTCP RR）。
 读循环在解析请求前先用 `rtsp::connection::try_read_interleaved` 摘掉整帧：
@@ -1459,7 +1473,7 @@ TrackTransport::Udp { rtp_socket, client_rtp_port, .. } => {
 
 `sink.handle_next` 是同步函数，而写端是 async 的。两者不能直接对接，所以：
 
-- TCP：先把 interleaved 帧收进 `Vec<u8>`，再作为一条消息投递 writer 任务；
+- TCP：每个 RTP 包先拼成一条 `$` 帧收进 `Vec<u8>`，再单独投递 writer 任务；
 - UDP：收进 `PacketBuffer`，发送端逐包 async `send_to`。
 
 `RtpOutput` 把“包边界”和“传输 framing”分开，sink 只负责前者。
@@ -1629,8 +1643,8 @@ RTP 时间戳是 u32，会回绕：
 | `media/src/rtp/rtp_h264.rs` | 同 AU 时间戳、marker、FU-A 边界 |
 | `media/src/rtp/rtp_h265.rs` | 参数集单包、FU 类型 49、marker |
 | `media/src/rtp/rtp_audio.rs` | G.711 160 步进、AAC 分片与 AU header |
-| `media/src/audio/g711.rs` | 静音/满幅编码、往返误差 |
-| `media/src/audio/aac.rs` | ADTS 头、AudioSpecificConfig、AU header |
+| `media/src/audio/g711.rs` | 静音/满幅编码、往返误差、Encoded/WAV/PCM 三种流式 backend、分块切帧与循环 |
+| `media/src/audio/aac.rs` | ADTS 头、AudioSpecificConfig、AU header、分块读取与循环回卷 |
 | `media/src/audio/wav.rs` | RIFF 流式定位、PCM/A-law/µ-law 分块解码、增量重采样 |
 | `media/src/sdp.rs` | H.264 SDP 生成 |
 | `rtsp/src/request.rs` | 方法/版本/请求解析 |
@@ -1649,6 +1663,8 @@ UDP × H.264 × PCMA/PCMU/AAC     可解码
 UDP × H.265 × PCMA/PCMU/AAC     可解码
 TCP × H.264 × PCMA/PCMU/AAC     可解码
 TCP × H.265 × PCMA/PCMU/AAC     可解码
+44.1kHz WAV × TCP/UDP            可解码（增量重采样到 8k）
+裸 PCM（8k/mono/s16le）× TCP/UDP 可解码
 TCP + AAC 连续播放 10 秒         稳定
 只发视频                          正常
 ```

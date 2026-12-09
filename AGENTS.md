@@ -1,39 +1,52 @@
 # AGENTS.md
 
-## Structure: 3 separate Cargo packages, NOT a workspace
+## Structure: one Cargo workspace with 3 packages
 
-- Root package `miniRtspServer` (binary) at `src/` — entrypoint `src/main.rs` → `src/server.rs` (`Server::run`).
-- `rtsp/` — RTSP protocol: `request`/`response` parsing, `router` → `handler` dispatch, `auth` (basic+digest), `connection`.
+- Root package `miniRtspServer` (binary) at `src/` — entrypoint `src/main.rs` → `src/server.rs` (`Server::run`). It is also the workspace root: root `Cargo.toml` has `[workspace]` with `members = ["media", "rtsp"]` and `default-members = [".", "media", "rtsp"]`.
+- `rtsp/` — RTSP protocol: `request`/`response` parsing, `router` → `handler` dispatch, `auth` (basic+digest, `AuthConfig`), `connection` (reader + `WriterHandle` writer task).
 - `media/` — H.264/H.265 bitstream parsing (`codec/`), RTP packetization (`rtp/`), SDP generation, `session`.
-- Root depends on both via path deps; there is **no `[workspace]` table**, so root-level cargo commands only cover the root package (sub-crates are compiled as dependencies but their tests/formatting are not run).
+- Root depends on both via path deps.
 
-Flow: `main.rs` binds `<LAN-IP>:5544` → per-connection `rtsp::router::Router::route` dispatches to a handler → `media::session::Session` feeds NALUs through `RtpSinkH264/H265`, written to the client's TCP stream.
+Flow: `main.rs` parses args, binds `<bind-ip>:<port>` → per-connection `rtsp::router::Router::route` dispatches to a handler → `media::session::Session` feeds NALUs through `RtpSinkH264/H265`, framed by a single writer task (TCP interleaved) or `tokio::net::UdpSocket`.
 
 ## Commands
 
-- Build / test what CI runs: `cargo build`, `cargo test` (from repo root).
-- **The real unit tests only run from inside the sub-crates**: `cd rtsp && cargo test`, `cd media && cargo test`. There is no way to run them via `-p` from the root (not a workspace).
-- Focused test: `cd rtsp && cargo test <name>`.
-- No clippy/rustfmt config and no fmt/clippy CI step; `cargo fmt` at root only formats `src/`, not `rtsp/`/`media/`.
+- Build / test what CI runs: `cargo build --workspace`, `cargo test --workspace` (from repo root; covers all three packages).
+- Per package: `cargo test -p media`, `cargo test -p rtsp`.
+- Focused test: `cargo test -p rtsp <name>`.
+- Clippy: `cargo clippy --workspace --all-targets`.
+- No clippy/rustfmt config and no fmt/clippy CI step. `cargo fmt` at the workspace root now covers `media/` and `rtsp/` too; the tree is not rustfmt-clean, so don't run it wholesale alongside unrelated changes.
 
-## Test state (verified at clean HEAD `0e4e51c`)
+## Test state
 
-- Root `cargo test` runs **0 tests** — CI's "Run tests" step is effectively a no-op.
-- `cd media && cargo test` **fails to compile**: the test module in `media/src/sdp.rs` imports `crate::session::MediaInfo`, which is private.
-- `cd rtsp && cargo test`: 6 pass, `auth::tests::test_parse_digest_header` **fails**.
-- These failures pre-date your change — run `cargo check` first to establish a baseline before assuming you broke the build (the `dev` branch carries uncommitted, sometimes non-compiling, work).
+- `cargo test --workspace`: `media` 69 pass, `rtsp` 23 pass, root 0 tests (entrypoint covered by end-to-end runs).
+- Verify end-to-end with `ffprobe`/`ffplay` over both `-rtsp_transport tcp` and `udp`.
 
-## Runtime gotchas (`src/main.rs`)
+## Runtime options (`src/main.rs`)
 
-- Listens on `<LAN-IP>:5544`; local IP is discovered via UDP connect to `8.8.8.8:80` — the server exits with "get local ip failed" without outbound network.
-- Video source is hard-coded to `$HOME/coder/rust/miniRtspServer/test.h265` (home-relative, not cwd). Sample streams (`test.h264`, `test.h265`, `testb.h265`) are in the repo root; other `*.h264`/`*.slice` files in the root are untracked scratch data.
-- RTP is written directly to the RTSP TCP connection; **no UDP RTP path exists**. `Setup` just echoes the client's `Transport` header back (plus `;ssrc=12345678`).
-- Hard-coded values: credentials `admin`/`123456` and digest realm `"rust rtsp-server"` in `rtsp/src/router.rs`; RTP-Info URL `192.168.3.27:5544` in `rtsp/src/handler.rs` (`PlayHandler`).
-- `Router::route` contains `todo!()` panics for `Pause`/`Announce`/`Uninitialized` methods and for a missing/unknown `Authorization` header — these crash the server, not return an error.
+```text
+miniRtspServer [video_file] [audio_file]
+  --port <port>         监听端口（默认 5544）
+  --bind <ip>           监听地址（默认用默认路由探测）
+  --user <name>         认证用户名（默认 admin）
+  --password <secret>   认证密码（默认 123456）
+  --realm <realm>       Digest realm（默认 "rust rtsp-server"）
+  --video <path>        视频文件
+  --audio <path>        音频文件
+  --timeout <secs>      会话空闲超时（默认 60）
+```
+
+- Without `--bind`, the local IP is discovered via UDP connect to `8.8.8.8:80`; the server exits with "get local ip failed" without outbound network. Use `--bind 0.0.0.0` offline.
+- Default video path is `$HOME/coder/rust/miniRtspServer/test.h265` (home-relative, not cwd). Sample streams (`test.h264`, `test.h265`, `testb.h265`) are in the repo root; other `*.h264`/`*.slice` files in the root are untracked scratch data.
+- Video/AAC/WAV/PCM/encoded G.711 files are streamed via `tokio::fs::File` in bounded blocks. Session creation scans video parameter sets and the audio header/first frame (to build SDP); the rest is read incrementally. WAV/PCM decode, downmix and resample incrementally. Playback loops by `seek` back to the start (`data` chunk for WAV).
+- Both TCP interleaved and UDP RTP/RTCP paths exist. `Setup` parses the client's `Transport` and replies with a normalized header (same mode/ports plus `;ssrc=...`); for UDP it binds an adjacent RTP/RTCP port pair with tokio sockets.
+- Still hard-coded: SSRCs (`VIDEO_SSRC`/`AUDIO_SSRC` in `media/src/session.rs`) and SDP `0.0.0.0`. RTP-Info now uses the track URL from SETUP instead of a fixed address.
+- Idle timeout applies only when not playing (a playing client sends no RTSP requests); `Session` ids are validated (`454` on mismatch).
+- Ctrl-C / SIGTERM triggers graceful shutdown (broadcast `closed`, RTCP BYE, then exit).
 
 ## CI / branches
 
-- `.github/workflows/rust.yml`: build + test only, triggers **only on `master`**. Development happens on `dev`, which gets no CI until a PR targets `master`.
+- `.github/workflows/rust.yml`: `cargo build/test --workspace`, triggers **only on `master`**. Development happens on `dev`, which gets no CI until a PR targets `master`.
 - `.github/workflows/release.yml`: on `v*` tags → builds `x86_64-unknown-linux-musl` static binary and uploads it as the release asset.
 
 ## Conventions
