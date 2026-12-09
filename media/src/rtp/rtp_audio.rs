@@ -4,9 +4,9 @@
 //! 超过 MTU 时按 RFC 3640 拆成多个 RTP 包，时间戳不变，marker 打在
 //! 最后一个分片。
 
-use std::time::{Duration, Instant};
+use std::{future::Future, pin::Pin, time::{Duration, Instant}};
 use crate::audio::AudioSource;
-use crate::rtp::rtp_packet::{RtpOutput, RtpPacket, RtpSink, RtpStats, RTP_MAX_PACKET_SIZE};
+use crate::rtp::rtp_packet::{RtpOutput, RtpPacket, RtpSink, RtpStats, RTP_MAX_PAYLOAD_SIZE};
 
 pub struct RtpSinkAudio {
     source: Box<dyn AudioSource>,
@@ -34,8 +34,12 @@ impl RtpSinkAudio {
 }
 
 impl RtpSink for RtpSinkAudio {
-    fn handle_next(&mut self, out: &mut dyn RtpOutput) -> bool {
-        let frame = match self.source.next_frame() {
+    fn handle_next<'a>(
+        &'a mut self,
+        out: &'a mut dyn RtpOutput,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+        let frame = match self.source.next_frame().await {
             Some(frame) => frame,
             None => return false,
         };
@@ -44,7 +48,7 @@ impl RtpSink for RtpSinkAudio {
         }
 
         let header_len = frame.au_header.as_ref().map_or(0, Vec::len);
-        let max_data = RTP_MAX_PACKET_SIZE.saturating_sub(header_len);
+        let max_data = RTP_MAX_PAYLOAD_SIZE.saturating_sub(header_len);
         if max_data == 0 {
             return false;
         }
@@ -98,6 +102,7 @@ impl RtpSink for RtpSinkAudio {
             );
         }
         true
+        })
     }
 
     fn frame_duration(&self) -> Duration {
@@ -139,12 +144,16 @@ mod tests {
             &self.info
         }
 
-        fn next_frame(&mut self) -> Option<AudioFrame> {
-            if self.frames.is_empty() {
-                None
-            } else {
-                Some(self.frames.remove(0))
-            }
+        fn next_frame(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Option<AudioFrame>> + Send + '_>> {
+            Box::pin(async move {
+                if self.frames.is_empty() {
+                    None
+                } else {
+                    Some(self.frames.remove(0))
+                }
+            })
         }
     }
 
@@ -172,8 +181,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn g711_one_packet_per_20ms_and_timestamp_step() {
+    #[tokio::test]
+    async fn g711_one_packet_per_20ms_and_timestamp_step() {
         let source = FakeSource {
             frames: vec![
                 AudioFrame {
@@ -191,8 +200,8 @@ mod tests {
         };
         let mut sink = RtpSinkAudio::new(Box::new(source), 1);
         let mut buf = PacketBuffer::new();
-        assert!(sink.handle_next(&mut buf));
-        assert!(sink.handle_next(&mut buf));
+        assert!(sink.handle_next(&mut buf).await);
+        assert!(sink.handle_next(&mut buf).await);
 
         let frames = parse_packets(&buf);
         assert_eq!(frames.len(), 2);
@@ -209,8 +218,8 @@ mod tests {
         assert!(stats.last_sent.is_some());
     }
 
-    #[test]
-    fn aac_adds_au_header_and_fragments() {
+    #[tokio::test]
+    async fn aac_adds_au_header_and_fragments() {
         let info = AudioTrackInfo {
             codec: AudioCodec::Aac,
             payload_type: 97,
@@ -221,7 +230,7 @@ mod tests {
         };
         let source = FakeSource {
             frames: vec![AudioFrame {
-                data: vec![0x55; RTP_MAX_PACKET_SIZE + 100],
+                data: vec![0x55; RTP_MAX_PAYLOAD_SIZE + 100],
                 samples: 1024,
                 au_header: Some(vec![0x00, 0x10, 0x03, 0x20]),
             }],
@@ -229,7 +238,7 @@ mod tests {
         };
         let mut sink = RtpSinkAudio::new(Box::new(source), 1);
         let mut buf = PacketBuffer::new();
-        assert!(sink.handle_next(&mut buf));
+        assert!(sink.handle_next(&mut buf).await);
 
         let frames = parse_packets(&buf);
         assert_eq!(frames.len(), 2);

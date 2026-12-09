@@ -42,6 +42,11 @@ fn header_value<'a>(req: &'a RtspRequest, name: &str) -> Option<&'a str> {
         })
 }
 
+/// 取 CSeq；缺失时用 "0"，避免旧代码的 `unwrap()` 在畸形请求上 panic。
+fn cseq(req: &RtspRequest) -> String {
+    header_value(req, "CSeq").unwrap_or("0").to_string()
+}
+
 impl<'a> SetupHandler<'a> {
     pub fn new(session: Arc<Mutex<Session<'a>>>) -> Self {
         Self { session }
@@ -86,8 +91,7 @@ impl Handler for OptionsHandler {
 
         // log::info!("{:#?}", req.headers);
 
-        let seq = req.headers.get("CSeq").unwrap();
-        headers.insert("CSeq", seq.to_string());
+        headers.insert("CSeq", cseq(req));
         headers.insert("User-Agent", "rtsp-server".to_owned());
         headers.insert(
             "Public",
@@ -100,8 +104,7 @@ impl Handler for OptionsHandler {
 impl Handler for DescribeHandler {
     fn handle(&mut self, req: &RtspRequest) -> RtspResponse<'_> {
         let mut headers: LinkedHashMap<&str, String> = LinkedHashMap::new();
-        let seq = req.headers.get("CSeq").unwrap();
-        headers.insert("CSeq", seq.to_string());
+        headers.insert("CSeq", cseq(req));
         headers.insert("User-Agent", "rust rtsp-server".to_string());
         headers.insert("Content-Type", "application/sdp".to_owned());
         // 相对 a=control 以 Content-Base 为基准解析。没有它，客户端会把
@@ -118,9 +121,8 @@ impl Handler for DescribeHandler {
 
 impl<'a> Handler for SetupHandler<'a> {
     fn handle(&mut self, req: &RtspRequest) -> RtspResponse<'_> {
-        let mut session = self.session.lock().unwrap();
-        let mut session_str = session.session_id.as_str().to_string();
-        session_str += ";timeout=60";
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let timeout_secs = session.timeout().as_secs();
 
         // SETUP 的 URL 决定这是视频还是音频 track。
         // Url 目前只有一个变体，直接解构即可。
@@ -189,11 +191,12 @@ impl<'a> Handler for SetupHandler<'a> {
         headers.insert("CSeq", seq.to_owned());
         headers.insert("User-Agent", USER_AGENT.to_string());
 
-        if let Some(session_header) = header_value(req, "Session") {
-            headers.insert("Session", session_header.to_owned() + ";timeout=60");
-        } else {
-            headers.insert("Session", session_str.to_string());
-        }
+        // 始终回显服务端自己的 session id，只拼一次 timeout，
+        // 不再把客户端传来的 `xxx;timeout=60` 再拼一次造成重复。
+        headers.insert(
+            "Session",
+            format!("{};timeout={}", session.session_id, timeout_secs),
+        );
 
         headers.insert("Transport", transport.header(session.ssrc(track)));
 
@@ -286,19 +289,22 @@ fn rtp_info_url(req: &RtspRequest, track_url: Option<&str>) -> String {
 impl<'a> Handler for PlayHandler<'a> {
     fn handle(&mut self, req: &RtspRequest) -> RtspResponse<'_> {
         let mut headers: LinkedHashMap<&str, String> = LinkedHashMap::new();
-        
-        let seq = header_value(req, "CSeq").unwrap_or("0");
-        headers.insert("CSeq", seq.to_string());
-        headers.insert("User-Agent", "rtsp-server".to_owned());
-        let session = header_value(req, "Session").unwrap_or("");
-        // check session.. to do list.
-        // 
-        headers.insert("Session", session.to_string());
 
-        let rtp_info = {
-            let session = self.session.lock().unwrap();
-            rtp_info_for(req, &session)
+        headers.insert("CSeq", cseq(req));
+        headers.insert("User-Agent", "rtsp-server".to_owned());
+
+        let (rtp_info, session_id, timeout_secs) = {
+            let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rtp_info_for(req, &session),
+                session.session_id.clone(),
+                session.timeout().as_secs(),
+            )
         };
+        headers.insert(
+            "Session",
+            format!("{};timeout={}", session_id, timeout_secs),
+        );
         // 每个 SETUP 过的 track 都有一条 RTP-Info。每个客户端连接新建 sink,
         // 序列号和时间戳都从 0 开始。
         headers.insert("RTP-Info", rtp_info);
@@ -334,16 +340,18 @@ impl<'a> Handler for TeardownHandler<'a> {
     fn handle(&mut self, req: &RtspRequest) -> RtspResponse<'_> {
         let mut headers: LinkedHashMap<&str, String> = LinkedHashMap::new();
 
-        let seq = req.headers.get("CSeq").unwrap();
-        headers.insert("CSeq", seq.to_string());
+        headers.insert("CSeq", cseq(req));
         headers.insert("User-Agent", "rtsp-server".to_owned());
 
         // check session.. to do list.
-        // 
-        let session = self.session.lock().unwrap();
-        headers.insert("Session", session.session_id.as_str().to_string());
+        //
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        headers.insert(
+            "Session",
+            format!("{};timeout={}", session.session_id, session.timeout().as_secs()),
+        );
 
-        session.teardown(); 
+        session.teardown();
         RtspResponse::new("200", Some(headers), None)
     }
 }
@@ -356,8 +364,11 @@ impl<'a> Handler for PauseHandler<'a> {
         headers.insert("CSeq", seq.to_owned());
         headers.insert("User-Agent", USER_AGENT.to_string());
 
-        let session = self.session.lock().unwrap();
-        headers.insert("Session", session.session_id.as_str().to_string());
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        headers.insert(
+            "Session",
+            format!("{};timeout={}", session.session_id, session.timeout().as_secs()),
+        );
         // 停发但保留 transport 和 sink，客户端可以再发 PLAY 继续。
         session.pause();
 

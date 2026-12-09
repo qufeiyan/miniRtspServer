@@ -3,8 +3,12 @@
 //! 输入是常见的 `.aac`（ADTS）文件：每帧 7/9 字节头 + raw AAC。
 //! RTP 发送时去掉 ADTS 头，按 RFC 3640 AAC-hbr 加上 AU header。
 
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::{future::Future, io, io::SeekFrom, pin::Pin};
+
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader},
+};
 
 use crate::sdp::{AacFmtp, Fmtp};
 
@@ -17,6 +21,7 @@ pub const ADTS_SAMPLE_RATES: [u32; 13] = [
 
 const AAC_PAYLOAD_TYPE: u8 = 97;
 const AAC_FRAME_SAMPLES: u32 = 1024;
+const ADTS_HEADER_LEN: usize = 7;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AdtsHeader {
@@ -100,6 +105,7 @@ fn au_header(size: usize) -> io::Result<Vec<u8>> {
     Ok(header)
 }
 
+/// 流式 ADTS 源：只缓冲当前帧，循环播放时 `seek(0)`。
 pub struct AacSource {
     reader: BufReader<File>,
     infinite: bool,
@@ -109,12 +115,17 @@ pub struct AacSource {
 }
 
 impl AacSource {
-    pub fn open(path: &str, infinite: bool) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let mut header = [0u8; 7];
-        read_exact_or_eof(&mut file, &mut header)?;
+    pub async fn open(path: &str, infinite: bool) -> io::Result<Self> {
+        let mut file = File::open(path).await?;
+        let mut header = [0u8; ADTS_HEADER_LEN];
+        if !read_exact_or_eof(&mut file, &mut header).await? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "AAC file shorter than an ADTS header",
+            ));
+        }
         let first = parse_adts_header(&header)?;
-        file.seek(SeekFrom::Start(0))?;
+        file.seek(SeekFrom::Start(0)).await?;
 
         let config = audio_specific_config(
             first.object_type,
@@ -147,8 +158,8 @@ impl AacSource {
         })
     }
 
-    fn read_frame(&mut self) -> io::Result<Option<(Vec<u8>, u32)>> {
-        match self.read_one_frame() {
+    async fn read_frame(&mut self) -> io::Result<Option<(Vec<u8>, u32)>> {
+        match self.read_one_frame().await {
             Ok(Some(frame)) => Ok(Some(frame)),
             // 干净 EOF：循环时回卷到文件头重读。
             Ok(None) if self.infinite => {
@@ -156,8 +167,8 @@ impl AacSource {
                     "audio: EOF after {} frames, seek back to start",
                     self.frames_read
                 );
-                self.reader.seek(SeekFrom::Start(0))?;
-                self.read_one_frame()
+                self.reader.seek(SeekFrom::Start(0)).await?;
+                self.read_one_frame().await
             }
             Ok(None) => Ok(None),
             // 文件尾有半帧/垃圾字节导致读取或解析失败：回卷后重读一次，
@@ -167,8 +178,8 @@ impl AacSource {
                     "audio: trailing garbage after {} frames, seek back to start",
                     self.frames_read
                 );
-                self.reader.seek(SeekFrom::Start(0))?;
-                match self.read_one_frame() {
+                self.reader.seek(SeekFrom::Start(0)).await?;
+                match self.read_one_frame().await {
                     Ok(frame) => Ok(frame),
                     Err(_) => {
                         log::error!("audio: re-read after loop failed, stopping stream");
@@ -181,24 +192,33 @@ impl AacSource {
     }
 
     /// 从当前位置读一帧；EOF 返回 `Ok(None)`，半帧/非法头/截断 payload 返回 `Err`。
-    fn read_one_frame(&mut self) -> io::Result<Option<(Vec<u8>, u32)>> {
-        let mut header = [0u8; 7];
-        if !read_exact_or_eof(&mut self.reader, &mut header)? {
+    async fn read_one_frame(&mut self) -> io::Result<Option<(Vec<u8>, u32)>> {
+        let mut header = [0u8; ADTS_HEADER_LEN];
+        if !read_exact_or_eof(&mut self.reader, &mut header).await? {
             return Ok(None);
         }
 
         let parsed = parse_adts_header(&header)?;
         if parsed.header_len == 9 {
             let mut crc = [0u8; 2];
-            self.reader.read_exact(&mut crc)?;
+            if !read_exact_or_eof(&mut self.reader, &mut crc).await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated ADTS CRC",
+                ));
+            }
         }
 
         let payload_len = parsed.frame_length - parsed.header_len;
         let mut data = vec![0u8; payload_len];
-        self.reader.read_exact(&mut data)?;
+        if !read_exact_or_eof(&mut self.reader, &mut data).await? {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ADTS frame",
+            ));
+        }
         Ok(Some((data, parsed.samples)))
     }
-
 }
 
 impl AudioSource for AacSource {
@@ -206,47 +226,52 @@ impl AudioSource for AacSource {
         &self.info
     }
 
-    fn next_frame(&mut self) -> Option<AudioFrame> {
-        match self.read_frame() {
-            Ok(Some((data, samples))) => {
-                self.frames_read += 1;
-                let header = match au_header(data.len()) {
-                    Ok(header) => header,
-                    Err(error) => {
-                        log::warn!("skip AAC frame: {error}");
-                        return None;
-                    }
-                };
-                Some(AudioFrame {
-                    data,
-                    samples,
-                    au_header: Some(header),
-                })
+    fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<AudioFrame>> + Send + '_>> {
+        Box::pin(async move {
+            match self.read_frame().await {
+                Ok(Some((data, samples))) => {
+                    self.frames_read += 1;
+                    let header = match au_header(data.len()) {
+                        Ok(header) => header,
+                        Err(error) => {
+                            log::warn!("skip AAC frame: {error}");
+                            return None;
+                        }
+                    };
+                    Some(AudioFrame {
+                        data,
+                        samples,
+                        au_header: Some(header),
+                    })
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    log::warn!("read AAC frame failed: {error}");
+                    None
+                }
             }
-            Ok(None) => None,
-            Err(error) => {
-                log::warn!("read AAC frame failed: {error}");
-                None
-            }
-        }
+        })
     }
 }
 
-fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+/// 读满 `buf`；对端在边界处 EOF 返回 `Ok(false)`，读到一半 EOF 返回 `Err`。
+async fn read_exact_or_eof<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> io::Result<bool> {
     let mut read = 0;
     while read < buf.len() {
-        match reader.read(&mut buf[read..]) {
+        match reader.read(&mut buf[read..]).await {
             Ok(0) => {
                 if read == 0 {
                     return Ok(false);
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "partial ADTS frame",
+                    "partial read",
                 ));
             }
             Ok(n) => read += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
@@ -256,6 +281,10 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     fn adts_header(
         profile: u8,
@@ -274,6 +303,25 @@ mod tests {
             (((frame_length & 0x07) << 5) | 0x1F) as u8,
             0xFC, // buffer fullness + 1 raw data block
         ]
+    }
+
+    fn temp_file(bytes: &[u8]) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "aac_source_{}_{}.aac",
+            std::process::id(),
+            n
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    async fn source(bytes: &[u8], infinite: bool) -> (AacSource, PathBuf) {
+        let path = temp_file(bytes);
+        let src = AacSource::open(path.to_str().unwrap(), infinite)
+            .await
+            .unwrap();
+        (src, path)
     }
 
     #[test]
@@ -300,8 +348,8 @@ mod tests {
         assert_eq!(header, vec![0x00, 0x10, 0x03, 0x20]);
     }
 
-    #[test]
-    fn infinite_loop_skips_trailing_garbage() {
+    #[tokio::test]
+    async fn infinite_loop_skips_trailing_garbage() {
         // 两帧 + 5 字节尾部垃圾（半帧），循环读应跳过垃圾、回卷到第一帧。
         let mut bytes = Vec::new();
         let h1 = adts_header(1, 4, 1, 11); // 7 字节头 + 4 字节 payload
@@ -312,22 +360,28 @@ mod tests {
         bytes.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
         bytes.extend_from_slice(&[0xFF, 0xF1, 0x50, 0x40, 0x18]); // 尾部垃圾
 
-        let path = std::env::temp_dir().join(format!("aac_garbage_test_{}.aac", std::process::id()));
-        std::fs::write(&path, &bytes).unwrap();
-        let mut src = AacSource::open(path.to_str().unwrap(), true).unwrap();
+        let (mut src, path) = source(&bytes, true).await;
 
-        assert_eq!(src.next_frame().unwrap().data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-        assert_eq!(src.next_frame().unwrap().data, vec![0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(
+            src.next_frame().await.unwrap().data,
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        assert_eq!(
+            src.next_frame().await.unwrap().data,
+            vec![0x01, 0x02, 0x03, 0x04]
+        );
         // 第三帧碰到尾部垃圾，应回卷到第一帧而不是返回 None。
-        assert_eq!(src.next_frame().unwrap().data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-
-        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            src.next_frame().await.unwrap().data,
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn infinite_loop_clean_eof_returns_identical_frames() {
+    #[tokio::test]
+    async fn infinite_loop_clean_eof_returns_identical_frames() {
         // 两帧完整 ADTS、无尾部垃圾：干净 EOF 回卷后第一帧应与最初逐字节一致，
-        // 证明 seek(0) 精确落回帧边界、重读数据无损。
+        // 证明回卷精确落回帧边界、重读数据无损。
         let mut bytes = Vec::new();
         let h1 = adts_header(1, 4, 1, 11); // 7 头 + 4 payload
         bytes.extend_from_slice(&h1);
@@ -336,20 +390,17 @@ mod tests {
         bytes.extend_from_slice(&h2);
         bytes.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
 
-        let path = std::env::temp_dir().join(format!("aac_clean_eof_test_{}.aac", std::process::id()));
-        std::fs::write(&path, &bytes).unwrap();
-        let mut src = AacSource::open(path.to_str().unwrap(), true).unwrap();
+        let (mut src, path) = source(&bytes, true).await;
 
-        let f1 = src.next_frame().unwrap().data;
+        let f1 = src.next_frame().await.unwrap().data;
         assert_eq!(f1, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-        let f2 = src.next_frame().unwrap().data;
+        let f2 = src.next_frame().await.unwrap().data;
         assert_eq!(f2, vec![0x01, 0x02, 0x03, 0x04]);
 
         // 干净 EOF：回卷后第一帧应与最初逐字节一致。
-        let f1_again = src.next_frame().unwrap().data;
+        let f1_again = src.next_frame().await.unwrap().data;
         assert_eq!(f1_again, f1);
         assert_eq!(f1_again, vec![0xDE, 0xAD, 0xBE, 0xEF]);
-
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_file(&path);
     }
 }

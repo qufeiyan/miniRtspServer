@@ -1,7 +1,4 @@
-use std::fs::File;
-use std::io::{Seek, SeekFrom};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{future::Future, io, pin::Pin, sync::Arc, time::{Duration, Instant}};
 use crate::codec::au::{
     AccessUnit, AuIterator, Codec, FileAuIterator, MAX_START_SKIP_AUS,
 };
@@ -9,7 +6,7 @@ use crate::codec::sps::FrameRate;
 use crate::codec::parse::NaluIterator;
 use crate::rtp::rtp_packet::RtpPacket;
 
-use super::rtp_packet::{RtpOutput, RtpSink, RtpStats, RTP_MAX_PACKET_SIZE};
+use super::rtp_packet::{RtpOutput, RtpSink, RtpStats, RTP_MAX_PAYLOAD_SIZE};
 
 const NALU_HEADER_SIZE: usize = 2; // 2 bytes for NALU header
 
@@ -17,7 +14,8 @@ pub struct RtpSinkH265 {
     clock_rate: u32,
     frame_rate: FrameRate,
     packet: RtpPacket,
-    filename: Arc<String>,
+    /// 码流文件路径。AU 迭代器首次播放时用 `tokio::fs::File` 流式打开。
+    path: Arc<String>,
     infinite: bool,
     /// 惰性打开的 AU 迭代器，起播时跳到第一个 IDR。
     au_iter: Option<FileAuIterator>,
@@ -34,7 +32,7 @@ pub struct RtpSinkH265 {
 }
 
 impl RtpSinkH265 {
-    pub fn new(filename: Arc<String>, payload_type: u8, clock_rate: u32, frame_rate: FrameRate, ssrc: u32, infinite: bool) -> Self {
+    pub fn new(path: Arc<String>, payload_type: u8, clock_rate: u32, frame_rate: FrameRate, ssrc: u32, infinite: bool) -> Self {
         let sequence_number = 0;
         let timestamp: u32 = 0;
         let packet = RtpPacket::new(payload_type, sequence_number, timestamp, ssrc, false);
@@ -42,7 +40,7 @@ impl RtpSinkH265 {
             clock_rate,
             frame_rate,
             packet,
-            filename,
+            path,
             infinite,
             au_iter: None,
             pending: None,
@@ -54,14 +52,28 @@ impl RtpSinkH265 {
         }
     }
 
-    /// 首次播放时打开文件并跳到第一个 IDR。
-    fn ensure_started(&mut self) {
+    /// 首次播放时流式打开文件并跳到第一个 IDR。
+    ///
+    /// 返回 `false` 表示文件打不开或读取失败，调用方应停止该轨道。
+    async fn ensure_started(&mut self) -> bool {
         if self.au_iter.is_some() {
-            return;
+            return true;
         }
 
-        let mut iter = self.get_au_iter();
-        let (first, skipped) = iter.skip_to_first_idr(MAX_START_SKIP_AUS);
+        let mut iter = match self.get_au_iter().await {
+            Ok(iter) => iter,
+            Err(error) => {
+                log::error!("open video stream failed: {error}");
+                return false;
+            }
+        };
+        let (first, skipped) = match iter.skip_to_first_idr(MAX_START_SKIP_AUS).await {
+            Ok(result) => result,
+            Err(error) => {
+                log::error!("read video stream failed: {error}");
+                return false;
+            }
+        };
         if skipped > 0 {
             log::info!("skipped {} AU(s) before the first IDR", skipped);
         }
@@ -73,6 +85,7 @@ impl RtpSinkH265 {
         }
         self.pending = first;
         self.au_iter = Some(iter);
+        true
     }
 
     /// 写完一个 RTP 包后更新 RTCP 统计。
@@ -81,30 +94,32 @@ impl RtpSinkH265 {
         self.octets = self.octets.wrapping_add(self.packet.payload.len() as u32);
     }
 
-    /// 发送一个 NALU.
+    /// 发送一个 NALU。返回 `false` 表示写出失败（调用方应停止发送）。
     ///
     /// `last_of_au` 表示它是当前 AU 的最后一个 NALU, marker 只会打在它的
     /// 最后一个 RTP 包上; 同一 AU 内其它包(包括 VPS/SPS/PPS/SEI) marker 都为 0.
-    fn send_nalu(&mut self, nalu: &[u8], last_of_au: bool, out: &mut dyn RtpOutput) {
+    fn send_nalu(&mut self, nalu: &[u8], last_of_au: bool, out: &mut dyn RtpOutput) -> bool {
         if nalu.is_empty() {
-            return;
+            return true;
         }
 
         let nalu_type = (nalu[0] & 0x7E) >> 1;
 
-        if nalu.len() <= RTP_MAX_PACKET_SIZE {
+        if nalu.len() <= RTP_MAX_PAYLOAD_SIZE {
             self.packet.payload.extend_from_slice(nalu);
             self.packet.marker = last_of_au;
-            self.packet.write_to(out).unwrap();
+            if self.packet.write_to(out).is_err() {
+                return false;
+            }
             self.record_packet();
 
             self.packet.payload.clear();
             self.packet.sequence_number = self.packet.sequence_number.wrapping_add(1);
-            return;
+            return true;
         }
 
-        // FU 分片: 每个 RTP 包的数据不超过 RTP_MAX_PACKET_SIZE - FU 头长度
-        let max_frag = RTP_MAX_PACKET_SIZE - 3; // 2-byte FU indicator + 1-byte FU header
+        // FU 分片: 每个 RTP 包的数据不超过 RTP_MAX_PAYLOAD_SIZE - FU 头长度
+        let max_frag = RTP_MAX_PAYLOAD_SIZE - 3; // 2-byte FU indicator + 1-byte FU header
         let mut pos = NALU_HEADER_SIZE; // 跳过原始 NAL header
         let mut first = true;
 
@@ -129,7 +144,9 @@ impl RtpSinkH265 {
             self.packet.marker = last && last_of_au;
             self.packet.payload.extend_from_slice(&nalu[pos..end]);
 
-            self.packet.write_to(out).unwrap();
+            if self.packet.write_to(out).is_err() {
+                return false;
+            }
             self.record_packet();
             self.packet.payload.clear();
             self.packet.sequence_number = self.packet.sequence_number.wrapping_add(1);
@@ -137,6 +154,7 @@ impl RtpSinkH265 {
             pos = end;
             first = false;
         }
+        true
     }
 }
 
@@ -153,19 +171,21 @@ impl RtpSinkH265 {
 //  S: 1 bit，分片开始位.
 //  E: 1 bit，分片结束位.
 impl RtpSinkH265 {
-    /// 发送一个 AU 的所有 NAL。
+    /// 发送一个 AU 的所有 NAL。返回 `false` 表示写出失败。
     ///
     /// 同一个 AU 内的 NAL/FU 共用一个 RTP 时间戳，marker 只打在最后一个包上。
-    pub fn handle_au(&mut self, au: &AccessUnit, out: &mut dyn RtpOutput) {
+    pub fn handle_au(&mut self, au: &AccessUnit, out: &mut dyn RtpOutput) -> bool {
         if au.is_empty() {
-            return;
+            return true;
         }
 
         let au_timestamp = self.packet.timestamp;
         let sent_at = Instant::now();
         let last_idx = au.nalus.len() - 1;
         for (i, nalu) in au.nalus.iter().enumerate() {
-            self.send_nalu(nalu, i == last_idx, out);
+            if !self.send_nalu(nalu, i == last_idx, out) {
+                return false;
+            }
         }
 
         // 记录最近一次实际发包的 (Instant, RTP)，供 RTCP SR 外推。
@@ -179,30 +199,41 @@ impl RtpSinkH265 {
             .timestamp_acc
             .wrapping_add(self.clock_rate as u64 * self.frame_rate.den as u64);
         self.packet.timestamp = (self.timestamp_acc / self.frame_rate.num as u64) as u32;
+        true
     }
 
-    fn get_au_iter(&self) -> FileAuIterator {
-        let mut file = File::open(self.filename.as_ref()).unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        AuIterator::new(NaluIterator::new(file, self.infinite), Codec::H265)
+    async fn get_au_iter(&self) -> io::Result<FileAuIterator> {
+        let nalu_iter = NaluIterator::open(self.path.as_str(), self.infinite).await?;
+        Ok(AuIterator::new(nalu_iter, Codec::H265))
     }
 }
 
 impl RtpSink for RtpSinkH265 {
-    fn handle_next(&mut self, out: &mut dyn RtpOutput) -> bool {
-        self.ensure_started();
-        if let Some(au) = self.pending.take() {
-            self.handle_au(&au, out);
-            return true;
-        }
-
-        match self.au_iter.as_mut().and_then(|iter| iter.next()) {
-            Some(au) => {
-                self.handle_au(&au, out);
-                true
+    fn handle_next<'a>(
+        &'a mut self,
+        out: &'a mut dyn RtpOutput,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.ensure_started().await {
+                return false;
             }
-            None => false,
-        }
+            if let Some(au) = self.pending.take() {
+                return self.handle_au(&au, out);
+            }
+
+            let next = match self.au_iter.as_mut() {
+                Some(iter) => iter.next_au().await,
+                None => return false,
+            };
+            match next {
+                Ok(Some(au)) => self.handle_au(&au, out),
+                Ok(None) => false,
+                Err(error) => {
+                    log::error!("read video stream failed: {error}");
+                    false
+                }
+            }
+        })
     }
 
     fn frame_duration(&self) -> Duration {

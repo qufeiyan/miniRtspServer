@@ -3,9 +3,13 @@
 //! `AudioSource` 只负责按帧产生编码后的 payload，RTP 打包由
 //! `rtp::rtp_audio` 负责。这样 G.711 和 AAC 可以共用同一个发送循环。
 
+use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
 
 use crate::sdp::Fmtp;
 
@@ -82,10 +86,11 @@ pub struct AudioFrame {
 
 pub trait AudioSource: Send {
     fn info(&self) -> &AudioTrackInfo;
-    fn next_frame(&mut self) -> Option<AudioFrame>;
+    /// 读下一帧。所有格式都按块从文件读取，所以返回 boxed future。
+    fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<AudioFrame>> + Send + '_>>;
 }
 
-pub fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn AudioSource>> {
+pub async fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn AudioSource>> {
     let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -93,34 +98,30 @@ pub fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn Audio
         .to_ascii_lowercase();
 
     match ext.as_str() {
-        "aac" | "adts" => Ok(Box::new(AacSource::open(path, infinite)?)),
-        "wav" => Ok(Box::new(G711Source::open_wav(path, infinite)?)),
-        "pcm" | "raw" => Ok(Box::new(G711Source::open_pcm(
-            path,
-            infinite,
-            AudioCodec::Pcma,
-        )?)),
-        "alaw" | "g711a" | "pcma" => Ok(Box::new(G711Source::open_encoded(
-            path,
-            infinite,
-            AudioCodec::Pcma,
-        )?)),
-        "ulaw" | "g711u" | "pcmu" => Ok(Box::new(G711Source::open_encoded(
-            path,
-            infinite,
-            AudioCodec::Pcmu,
-        )?)),
+        "aac" | "adts" => Ok(Box::new(AacSource::open(path, infinite).await?)),
+        // WAV/裸 PCM 同样按块读取，边解码边转换成 G.711 帧。
+        "wav" => Ok(Box::new(G711Source::open_wav(path, infinite).await?)),
+        "pcm" | "raw" => Ok(Box::new(
+            G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?,
+        )),
+        // 已编码的 G.711 直接流式读取，不占整文件内存。
+        "alaw" | "g711a" | "pcma" => Ok(Box::new(
+            G711Source::open_encoded(path, infinite, AudioCodec::Pcma).await?,
+        )),
+        "ulaw" | "g711u" | "pcmu" => Ok(Box::new(
+            G711Source::open_encoded(path, infinite, AudioCodec::Pcmu).await?,
+        )),
         _ => {
             // 没有扩展名时按文件头猜：RIFF 开头当 WAV，否则按 16-bit PCM。
-            let bytes = std::fs::read(path)?;
-            if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-                Ok(Box::new(G711Source::from_wav_bytes(&bytes, infinite)?))
+            let mut head = [0u8; 12];
+            let mut file = tokio::fs::File::open(path).await?;
+            let read = file.read(&mut head).await?;
+            if read >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+                Ok(Box::new(G711Source::open_wav(path, infinite).await?))
             } else {
-                Ok(Box::new(G711Source::from_pcm_bytes(
-                    &bytes,
-                    infinite,
-                    AudioCodec::Pcma,
-                )))
+                Ok(Box::new(
+                    G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?,
+                ))
             }
         }
     }

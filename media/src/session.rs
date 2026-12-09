@@ -1,10 +1,14 @@
 use std::{
     collections::HashMap,
-    fs::File,
-    net::{IpAddr, UdpSocket},
-    sync::{Arc, Mutex},
+    io,
+    net::IpAddr,
+    sync::Arc,
+    time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{
+    net::UdpSocket,
+    sync::{watch, Mutex},
+};
 
 use crate::{
     audio::{open_audio_source, AudioCodec, AudioTrackInfo},
@@ -24,6 +28,9 @@ use crate::{
 const RTP_PAYLOAD_TYPE_H26X: u8 = 96;
 pub const VIDEO_SSRC: u32 = 12345678;
 pub const AUDIO_SSRC: u32 = 12345679;
+
+/// 一路媒体的 sink 句柄；tokio Mutex 允许发送任务在锁内 await 流式读取。
+pub type SinkHandle = Arc<Mutex<Box<dyn RtpSink>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Track {
@@ -211,11 +218,12 @@ pub struct Session<'a> {
     session_name: &'a str,
     pub session_id: String,
     /// 每路媒体的 RTP sink。key 是 track 名（video/audio）。
-    pub sinks: HashMap<String, Arc<Mutex<Box<dyn RtpSink>>>>,
+    pub sinks: HashMap<String, SinkHandle>,
     audio_info: Option<AudioTrackInfo>,
     fmtps: HashMap<String, Fmtp>,
     /// 从视频 SPS VUI 解析出的真实帧率；没有 VUI 时用 25fps。
     video_frame_rate: FrameRate,
+    /// 视频码流文件路径。sink 用 `tokio::fs::File` 按需流式读取。
     video_file: Option<Arc<String>>,
     audio_file: Option<Arc<String>>,
     /// SETUP 时客户端请求的每个 track URL，PLAY 的 RTP-Info 要引用它们。
@@ -224,16 +232,24 @@ pub struct Session<'a> {
     pub peer_ip: IpAddr,
     /// PLAY/PAUSE/TEARDOWN 状态，每个媒体发送任务订阅一份。
     tx_play: watch::Sender<PlayState>,
+    /// 连接空闲多久后判定 session 超时（RTSP `Session: ...;timeout=`）。
+    timeout: Duration,
 }
 
 impl<'a> Session<'a> {
-    pub fn new(
+    /// 构造一个连接的媒体会话。
+    ///
+    /// 视频/音频文件保持路径，播放时用 `tokio::fs::File` 流式读取；
+    /// 参数集只扫描文件开头，不会把整个文件读进内存。任何文件/参数集
+    /// 错误都以 `Err` 返回，由调用方决定如何响应，绝不在 accept 循环里 panic。
+    pub async fn new(
         session_name: &'a str,
         video_file: Option<Arc<String>>,
         audio_file: Option<Arc<String>>,
         peer_ip: IpAddr,
         tx_play: watch::Sender<PlayState>,
-    ) -> Self {
+        timeout: Duration,
+    ) -> io::Result<Self> {
         const CHARSET: &[u8] = b"0123456789";
         const SESSION_LEN: usize = 10;
         use rand::Rng;
@@ -258,17 +274,21 @@ impl<'a> Session<'a> {
             transports: HashMap::new(),
             peer_ip,
             tx_play,
+            timeout,
         };
 
-        session.add_fmtp(Track::Video);
+        session.add_fmtp(Track::Video).await?;
 
-        let file = session.video_file.as_ref().unwrap().clone();
         let clock_rate = 90000;
         let frame_rate = session.video_frame_rate;
+        let path = session
+            .video_file
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no video file"))?;
         match session.fmtps.get(&String::from(Track::Video)).unwrap() {
             Fmtp::H264(fmtp) => {
                 let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH264::new(
-                    file,
+                    path,
                     fmtp.payload_type as u8,
                     clock_rate,
                     frame_rate,
@@ -279,7 +299,7 @@ impl<'a> Session<'a> {
             }
             Fmtp::H265(fmtp) => {
                 let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH265::new(
-                    file,
+                    path,
                     fmtp.payload_type as u8,
                     clock_rate,
                     frame_rate,
@@ -288,11 +308,16 @@ impl<'a> Session<'a> {
                 ));
                 session.add_sink(Track::Video, Arc::new(Mutex::new(rtp_sink)));
             }
-            Fmtp::Aac(_) => {}
+            Fmtp::Aac(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "video track is not H.264/H.265",
+                ))
+            }
         }
 
         if let Some(audio_file) = session.audio_file.clone() {
-            match open_audio_source(audio_file.as_ref(), true) {
+            match open_audio_source(audio_file.as_ref(), true).await {
                 Ok(source) => {
                     let info = source.info().clone();
                     log::info!(
@@ -312,15 +337,27 @@ impl<'a> Session<'a> {
             }
         }
 
-        session
+        Ok(session)
     }
 
-    fn add_sink(&mut self, track: Track, sink: Arc<Mutex<Box<dyn RtpSink>>>) {
+    fn add_sink(&mut self, track: Track, sink: SinkHandle) {
         self.sinks.insert(String::from(track), sink);
     }
 
-    pub fn sink(&self, track: Track) -> Option<Arc<Mutex<Box<dyn RtpSink>>>> {
+    pub fn sink(&self, track: Track) -> Option<SinkHandle> {
         self.sinks.get(track.as_str()).cloned()
+    }
+
+    /// 取所有已建立 sink 的句柄，供异步收集 RTCP 统计（tokio Mutex 不能在
+    /// 持有 session 的 std 锁时 await）。
+    pub fn sink_handles(&self) -> Vec<(Track, SinkHandle)> {
+        [Track::Video, Track::Audio]
+            .into_iter()
+            .filter_map(|track| {
+                let key = track.as_str();
+                self.sinks.get(key).map(|sink| (track, Arc::clone(sink)))
+            })
+            .collect()
     }
 
     pub fn audio_info(&self) -> Option<&AudioTrackInfo> {
@@ -331,82 +368,99 @@ impl<'a> Session<'a> {
         self.audio_info.is_some()
     }
 
-    fn add_fmtp(&mut self, track: Track) {
+    async fn add_fmtp(&mut self, track: Track) -> io::Result<()> {
         match track {
             Track::Video => {
-                let video_file = self.video_file.clone().unwrap();
-                let mut file = File::open(video_file.as_ref()).unwrap();
-                if let parse::ParameterSet::H264 { sps, pps } = parse::parse_h264(&mut file) {
-                    match sps::parse_h264_sps(&sps) {
-                        Some(info) => {
-                            if let Some(fps) = info.fps {
-                                self.video_frame_rate = fps;
-                            } else {
-                                log::warn!(
-                                    "H.264 SPS has no VUI timing info, use {:.3} fps",
+                let path = self
+                    .video_file
+                    .as_ref()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no video file"))?;
+                match parse::parse_parameter_sets(path.as_str()).await? {
+                    parse::ParameterSet::H264 { sps, pps } => {
+                        match sps::parse_h264_sps(&sps) {
+                            Some(info) => {
+                                if let Some(fps) = info.fps {
+                                    self.video_frame_rate = fps;
+                                } else {
+                                    log::warn!(
+                                        "H.264 SPS has no VUI timing info, use {:.3} fps",
+                                        self.video_frame_rate.fps()
+                                    );
+                                }
+                                log::info!(
+                                    "H.264 SPS: profile={}, level={}, fps={:.3}",
+                                    info.profile_idc,
+                                    info.level_idc,
                                     self.video_frame_rate.fps()
                                 );
                             }
-                            log::info!(
-                                "H.264 SPS: profile={}, level={}, fps={:.3}",
-                                info.profile_idc,
-                                info.level_idc,
-                                self.video_frame_rate.fps()
-                            );
+                            None => log::warn!("parse H.264 SPS failed"),
                         }
-                        None => log::warn!("parse H.264 SPS failed"),
+
+                        let profile_level_id = if sps.len() >= 4 {
+                            sps[1..4].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        let h264_fmtp = H264Fmtp {
+                            payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
+                            packetization_mode: 1,
+                            profile_level_id,
+                            sps,
+                            pps,
+                        };
+                        self.fmtps
+                            .insert(String::from(track), Fmtp::H264(h264_fmtp));
                     }
-
-                    let h264_fmtp = H264Fmtp {
-                        payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
-                        packetization_mode: 1,
-                        profile_level_id: sps[1..4].to_vec(),
-                        sps,
-                        pps,
-                    };
-                    self.fmtps.insert(String::from(track), Fmtp::H264(h264_fmtp));
-                } else if let parse::ParameterSet::H265 { vps, sps, pps } =
-                    parse::parse_h265(&mut file)
-                {
-                    let (profile_id, tier_flag, level_id) = match sps::parse_h265_sps(&sps) {
-                        Some(info) => {
-                            if let Some(fps) = info.fps {
-                                self.video_frame_rate = fps;
-                            } else {
-                                log::warn!(
-                                    "H.265 SPS has no VUI timing info, use {:.3} fps",
+                    parse::ParameterSet::H265 { vps, sps, pps } => {
+                        let (profile_id, tier_flag, level_id) = match sps::parse_h265_sps(&sps) {
+                            Some(info) => {
+                                if let Some(fps) = info.fps {
+                                    self.video_frame_rate = fps;
+                                } else {
+                                    log::warn!(
+                                        "H.265 SPS has no VUI timing info, use {:.3} fps",
+                                        self.video_frame_rate.fps()
+                                    );
+                                }
+                                log::info!(
+                                    "H.265 SPS: profile={}, tier={}, level={}, fps={:.3}",
+                                    info.profile_idc,
+                                    info.tier_flag as u8,
+                                    info.level_idc,
                                     self.video_frame_rate.fps()
                                 );
+                                (Some(info.profile_idc), Some(info.tier_flag), Some(info.level_idc))
                             }
-                            log::info!(
-                                "H.265 SPS: profile={}, tier={}, level={}, fps={:.3}",
-                                info.profile_idc,
-                                info.tier_flag as u8,
-                                info.level_idc,
-                                self.video_frame_rate.fps()
-                            );
-                            (Some(info.profile_idc), Some(info.tier_flag), Some(info.level_idc))
-                        }
-                        None => {
-                            log::warn!("parse H.265 SPS failed");
-                            (None, None, None)
-                        }
-                    };
+                            None => {
+                                log::warn!("parse H.265 SPS failed");
+                                (None, None, None)
+                            }
+                        };
 
-                    let h265_fmtp = H265Fmtp {
-                        payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
-                        profile_id,
-                        tier_flag,
-                        level_id,
-                        vps,
-                        sps,
-                        pps,
-                    };
-                    self.fmtps.insert(String::from(track), Fmtp::H265(h265_fmtp));
+                        let h265_fmtp = H265Fmtp {
+                            payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
+                            profile_id,
+                            tier_flag,
+                            level_id,
+                            vps,
+                            sps,
+                            pps,
+                        };
+                        self.fmtps
+                            .insert(String::from(track), Fmtp::H265(h265_fmtp));
+                    }
+                    parse::ParameterSet::Other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "no H.264/H.265 parameter sets in video file",
+                        ));
+                    }
                 }
             }
             Track::Audio | Track::Uninitialized => {}
         }
+        Ok(())
     }
 
     pub fn generare_sdp(&self) -> SDP {
@@ -524,32 +578,37 @@ impl<'a> Session<'a> {
         *self.tx_play.borrow()
     }
 
+    /// 会话空闲超时时间（`Session: ...;timeout=` 的秒数来源）。
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<PlayState> {
         self.tx_play.subscribe()
     }
 
-    /// 生成 RTCP 所需的每 track 统计快照。
-    ///
-    /// 音频的时钟频率来自 ADTS 头（或 G.711 的 8000），不是写死的。
-    pub fn rtcp_tracks(&self) -> Vec<RtcpTrack> {
-        let mut tracks = Vec::new();
-
-        for track in [Track::Video, Track::Audio] {
-            let Some(sink) = self.sinks.get(track.as_str()) else {
-                continue;
-            };
-            if let Ok(sink) = sink.lock() {
-                tracks.push(RtcpTrack {
-                    track,
-                    ssrc: sink.ssrc(),
-                    clock_rate: sink.clock_rate(),
-                    stats: sink.stats(),
-                });
-            }
-        }
-
-        tracks
+    /// 生成 RTCP 所需的每 track 统计快照（测试用）。
+    #[cfg(test)]
+    pub async fn rtcp_tracks(&self) -> Vec<RtcpTrack> {
+        collect_rtcp_tracks(self.sink_handles()).await
     }
+}
+
+/// 逐个锁住 sink 收集 RTCP 快照。
+pub async fn collect_rtcp_tracks(
+    sinks: Vec<(Track, SinkHandle)>,
+) -> Vec<RtcpTrack> {
+    let mut tracks = Vec::new();
+    for (track, sink) in sinks {
+        let sink = sink.lock().await;
+        tracks.push(RtcpTrack {
+            track,
+            ssrc: sink.ssrc(),
+            clock_rate: sink.clock_rate(),
+            stats: sink.stats(),
+        });
+    }
+    tracks
 }
 
 #[cfg(test)]
@@ -572,6 +631,7 @@ mod tests {
             transports: HashMap::new(),
             peer_ip: "127.0.0.1".parse().unwrap(),
             tx_play,
+            timeout: Duration::from_secs(60),
         };
         (session, rx)
     }
@@ -600,10 +660,10 @@ mod tests {
         assert!(!closed.playing);
     }
 
-    #[test]
-    fn empty_session_has_no_rtcp_tracks() {
+    #[tokio::test]
+    async fn empty_session_has_no_rtcp_tracks() {
         let (session, _rx) = session();
-        assert!(session.rtcp_tracks().is_empty());
+        assert!(session.rtcp_tracks().await.is_empty());
     }
 
     #[test]

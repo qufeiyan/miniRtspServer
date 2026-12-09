@@ -1,4 +1,25 @@
+use std::{future::Future, io, pin::Pin};
+
 use super::parse::NaluIterator;
+
+/// `NaluSource::next_nalu` 返回的 future。显式别名避免 clippy 的
+/// `type_complexity` 警告。
+pub type NextNaluFuture<'a> =
+    Pin<Box<dyn Future<Output = io::Result<Option<Vec<u8>>>> + Send + 'a>>;
+
+/// 异步 NALU 来源。
+///
+/// 文件流（`NaluIterator`）每次 `next_nalu` 可能触发块读取，所以 AU 分组
+/// 也必须异步；测试里可以直接用一个 `Vec` 的迭代器实现。
+pub trait NaluSource: Send {
+    fn next_nalu<'a>(&'a mut self) -> NextNaluFuture<'a>;
+}
+
+impl NaluSource for NaluIterator {
+    fn next_nalu<'a>(&'a mut self) -> NextNaluFuture<'a> {
+        Box::pin(async move { NaluIterator::next_nalu(self).await })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
@@ -169,7 +190,7 @@ pub struct AuIterator<I> {
 
 impl<I> AuIterator<I>
 where
-    I: Iterator<Item = Vec<u8>>,
+    I: NaluSource,
 {
     pub fn new(inner: I, codec: Codec) -> Self {
         Self {
@@ -213,18 +234,17 @@ where
     }
 }
 
-impl<I> Iterator for AuIterator<I>
+impl<I> AuIterator<I>
 where
-    I: Iterator<Item = Vec<u8>>,
+    I: NaluSource,
 {
-    type Item = AccessUnit;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// 读下一个 AU。流结束返回 `Ok(None)`，底层读取失败返回 `Err`。
+    pub async fn next_au(&mut self) -> io::Result<Option<AccessUnit>> {
         loop {
-            let nalu = match self.inner.next() {
+            let nalu = match self.inner.next_nalu().await? {
                 Some(nalu) => nalu,
                 // 流结束: 最后一个 AU 在这里吐出
-                None => return self.current.take(),
+                None => return Ok(self.current.take()),
             };
 
             if nalu.is_empty() {
@@ -240,7 +260,7 @@ where
                     let au = self.start_au(nalu);
                     // 上一个 AU 到此结束
                     if let Some(prev) = self.current.replace(au) {
-                        return Some(prev);
+                        return Ok(Some(prev));
                     }
                 } else if let Some(au) = self.current.as_mut() {
                     // 同一帧的后续 slice
@@ -258,29 +278,27 @@ where
             }
         }
     }
-}
 
-impl<I> AuIterator<I>
-where
-    I: Iterator<Item = Vec<u8>>,
-{
     /// 跳到第一个 IDR，返回该 AU 和跳过的 AU 数。
     ///
     /// 新客户端必须从 IDR 开始，否则缺参考帧无法解码。文件在 `max_skip`
     /// 个 AU 内没有 IDR 时返回 `None`，迭代器停在已消费 `max_skip` 个 AU
     /// 的位置，调用方可以从那里继续。
-    pub fn skip_to_first_idr(&mut self, max_skip: u32) -> (Option<AccessUnit>, u32) {
+    pub async fn skip_to_first_idr(
+        &mut self,
+        max_skip: u32,
+    ) -> io::Result<(Option<AccessUnit>, u32)> {
         let mut skipped = 0;
-        for au in self.by_ref() {
+        while let Some(au) = self.next_au().await? {
             if au.is_idr {
-                return (Some(au), skipped);
+                return Ok((Some(au), skipped));
             }
             skipped += 1;
             if skipped >= max_skip {
                 break;
             }
         }
-        (None, skipped)
+        Ok((None, skipped))
     }
 }
 
@@ -293,6 +311,13 @@ pub const MAX_START_SKIP_AUS: u32 = 1000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试用内存 NALU 源。
+    impl NaluSource for std::vec::IntoIter<Vec<u8>> {
+        fn next_nalu<'a>(&'a mut self) -> NextNaluFuture<'a> {
+            Box::pin(async move { Ok(Iterator::next(self)) })
+        }
+    }
 
     fn h264(nalu_type: u8, first_slice: bool) -> Vec<u8> {
         vec![
@@ -310,8 +335,8 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn h264_groups_parameter_sets_and_multi_slice() {
+    #[tokio::test]
+    async fn h264_groups_parameter_sets_and_multi_slice() {
         let stream = vec![
             h264(7, false),  // SPS
             h264(8, false),  // PPS
@@ -324,7 +349,7 @@ mod tests {
 
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H264);
 
-        let au1 = iter.next().unwrap();
+        let au1 = iter.next_au().await.unwrap().unwrap();
         assert_eq!(au1.nalus.len(), 5);
         assert_eq!(au1.nalus[0][0] & 0x1F, 7);
         assert_eq!(au1.nalus[3][0] & 0x1F, 5);
@@ -332,17 +357,17 @@ mod tests {
         assert!(au1.is_idr);
         assert!(au1.is_irap);
 
-        let au2 = iter.next().unwrap();
+        let au2 = iter.next_au().await.unwrap().unwrap();
         assert_eq!(au2.nalus.len(), 2);
         assert_eq!(au2.nalus[0][0] & 0x1F, 1);
         assert!(!au2.is_idr);
         assert!(!au2.is_irap);
 
-        assert!(iter.next().is_none());
+        assert!(iter.next_au().await.unwrap().is_none());
     }
 
-    #[test]
-    fn h265_groups_parameter_sets() {
+    #[tokio::test]
+    async fn h265_groups_parameter_sets() {
         let stream = vec![
             h265(32, false), // VPS
             h265(33, false), // SPS
@@ -354,35 +379,35 @@ mod tests {
 
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H265);
 
-        let au1 = iter.next().unwrap();
+        let au1 = iter.next_au().await.unwrap().unwrap();
         assert_eq!(au1.nalus.len(), 5);
         assert_eq!((au1.nalus[0][0] & 0x7E) >> 1, 32);
         assert_eq!((au1.nalus[4][0] & 0x7E) >> 1, 19);
         assert!(au1.is_idr);
 
-        let au2 = iter.next().unwrap();
+        let au2 = iter.next_au().await.unwrap().unwrap();
         assert_eq!(au2.nalus.len(), 1);
         assert_eq!((au2.nalus[0][0] & 0x7E) >> 1, 1);
         assert!(!au2.is_idr);
 
-        assert!(iter.next().is_none());
+        assert!(iter.next_au().await.unwrap().is_none());
     }
 
-    #[test]
-    fn h265_irap_is_not_necessarily_idr() {
+    #[tokio::test]
+    async fn h265_irap_is_not_necessarily_idr() {
         let stream = vec![
             h265(21, true), // CRA: IRAP, 但不是 IDR
             h265(1, true),
         ];
 
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H265);
-        let au1 = iter.next().unwrap();
+        let au1 = iter.next_au().await.unwrap().unwrap();
         assert!(au1.is_irap);
         assert!(!au1.is_idr);
     }
 
-    #[test]
-    fn h265_suffix_sei_stays_in_current_au() {
+    #[tokio::test]
+    async fn h265_suffix_sei_stays_in_current_au() {
         let stream = vec![
             h265(19, true),  // IDR
             h265(40, false), // suffix SEI
@@ -391,16 +416,16 @@ mod tests {
 
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H265);
 
-        let au1 = iter.next().unwrap();
+        let au1 = iter.next_au().await.unwrap().unwrap();
         assert_eq!(au1.nalus.len(), 2);
         assert_eq!((au1.nalus[1][0] & 0x7E) >> 1, 40);
 
-        let au2 = iter.next().unwrap();
+        let au2 = iter.next_au().await.unwrap().unwrap();
         assert_eq!(au2.nalus.len(), 1);
     }
 
-    #[test]
-    fn idr_without_inband_params_gets_cached_params() {
+    #[tokio::test]
+    async fn idr_without_inband_params_gets_cached_params() {
         let stream = vec![
             h264(7, false), // SPS
             h264(8, false), // PPS
@@ -412,13 +437,13 @@ mod tests {
 
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H264);
 
-        assert_eq!(iter.next().unwrap().nalus.len(), 3);
+        assert_eq!(iter.next_au().await.unwrap().unwrap().nalus.len(), 3);
 
-        let au2 = iter.next().unwrap();
+        let au2 = iter.next_au().await.unwrap().unwrap();
         assert_eq!(au2.nalus.len(), 1);
         assert!(!au2.is_idr);
 
-        let au3 = iter.next().unwrap();
+        let au3 = iter.next_au().await.unwrap().unwrap();
         assert!(au3.is_idr);
         // AUD 保持在第一个, 参数集补在它后面
         assert_eq!(au3.nalus.len(), 4);
@@ -427,11 +452,11 @@ mod tests {
         assert_eq!(au3.nalus[2][0] & 0x1F, 8);
         assert_eq!(au3.nalus[3][0] & 0x1F, 5);
 
-        assert!(iter.next().is_none());
+        assert!(iter.next_au().await.unwrap().is_none());
     }
 
-    #[test]
-    fn h265_idr_gets_latest_vps_sps_pps() {
+    #[tokio::test]
+    async fn h265_idr_gets_latest_vps_sps_pps() {
         // 用最后一个字节区分新旧两套参数集
         let with_id = |nalu_type: u8, first_slice: bool, id: u8| {
             let mut nalu = h265(nalu_type, first_slice);
@@ -451,9 +476,9 @@ mod tests {
             with_id(20, true, 0),  // IDR 2: 带内没有参数集
         ];
 
-        let iter = AuIterator::new(stream.into_iter(), Codec::H265);
+        let mut iter = AuIterator::new(stream.into_iter(), Codec::H265);
         let mut last = None;
-        for au in iter {
+        while let Some(au) = iter.next_au().await.unwrap() {
             if au.is_idr {
                 last = Some(au);
             }
@@ -471,17 +496,17 @@ mod tests {
         assert_eq!(au.nalus[2].last(), Some(&2));
     }
 
-    #[test]
-    fn empty_nalus_are_skipped() {
+    #[tokio::test]
+    async fn empty_nalus_are_skipped() {
         let stream = vec![vec![], h264(1, true), vec![]];
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H264);
 
-        assert_eq!(iter.next().unwrap().nalus.len(), 1);
-        assert!(iter.next().is_none());
+        assert_eq!(iter.next_au().await.unwrap().unwrap().nalus.len(), 1);
+        assert!(iter.next_au().await.unwrap().is_none());
     }
 
-    #[test]
-    fn skip_to_first_idr_returns_the_idr_and_count() {
+    #[tokio::test]
+    async fn skip_to_first_idr_returns_the_idr_and_count() {
         let stream = vec![
             h264(1, true), // P
             h264(1, true), // P
@@ -490,15 +515,15 @@ mod tests {
         ];
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H264);
 
-        let (first, skipped) = iter.skip_to_first_idr(100);
+        let (first, skipped) = iter.skip_to_first_idr(100).await.unwrap();
         assert_eq!(skipped, 2);
         assert!(first.unwrap().is_idr);
         // IDR 之后的 AU 还能继续读
-        assert!(!iter.next().unwrap().is_idr);
+        assert!(!iter.next_au().await.unwrap().unwrap().is_idr);
     }
 
-    #[test]
-    fn skip_to_first_idr_stops_at_limit() {
+    #[tokio::test]
+    async fn skip_to_first_idr_stops_at_limit() {
         let stream = vec![
             h264(1, true),
             h264(1, true),
@@ -507,10 +532,10 @@ mod tests {
         ];
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H264);
 
-        let (first, skipped) = iter.skip_to_first_idr(2);
+        let (first, skipped) = iter.skip_to_first_idr(2).await.unwrap();
         assert!(first.is_none());
         assert_eq!(skipped, 2);
         // 停在第三个 AU（还没到 IDR）
-        assert!(!iter.next().unwrap().is_idr);
+        assert!(!iter.next_au().await.unwrap().unwrap().is_idr);
     }
 }

@@ -1,10 +1,11 @@
 //! RTSP `Transport` 头解析与 UDP 端口分配。
 
 use std::io;
-use std::net::UdpSocket;
+use std::net::UdpSocket as StdUdpSocket;
 use std::sync::Arc;
 
 use media::session::TrackTransport;
+use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParsedTransport {
@@ -78,15 +79,20 @@ fn parse_pair_u16(value: &str, key: &str) -> Option<(u16, u16)> {
 }
 
 /// 绑定一对相邻的 RTP/RTCP UDP 端口。
+///
+/// 先用阻塞 socket 绑定并 `set_nonblocking(true)`，再转成
+/// `tokio::net::UdpSocket`，之后所有收发都是 async 的。
 pub fn bind_udp_pair() -> io::Result<(UdpSocket, UdpSocket)> {
     for _ in 0..64 {
-        let rtp = UdpSocket::bind(("0.0.0.0", 0))?;
+        let rtp = StdUdpSocket::bind(("0.0.0.0", 0))?;
+        rtp.set_nonblocking(true)?;
         let port = rtp.local_addr()?.port();
         if port == u16::MAX {
             continue;
         }
-        if let Ok(rtcp) = UdpSocket::bind(("0.0.0.0", port + 1)) {
-            return Ok((rtp, rtcp));
+        if let Ok(rtcp) = StdUdpSocket::bind(("0.0.0.0", port + 1)) {
+            rtcp.set_nonblocking(true)?;
+            return Ok((UdpSocket::from_std(rtp)?, UdpSocket::from_std(rtcp)?));
         }
     }
     Err(io::Error::new(
@@ -146,8 +152,8 @@ mod tests {
         assert!(parse_transport("RTP/AVP;multicast;client_port=5000-5001").is_none());
     }
 
-    #[test]
-    fn binds_adjacent_ports() {
+    #[tokio::test]
+    async fn binds_adjacent_ports() {
         let (rtp, rtcp) = bind_udp_pair().unwrap();
         let a = rtp.local_addr().unwrap().port();
         let b = rtcp.local_addr().unwrap().port();

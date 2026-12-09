@@ -73,6 +73,7 @@ impl<'a> RtspResponse<'a> {
             "400" => "Bad Request",
             "401" => "Unauthorized",
             "404" => "Not Found",
+            "454" => "Session Not Found",
             "461" => "Unsupported Transport",
             "500" => "Internal Server Error",
             "501" => "Not Implemented",

@@ -74,13 +74,18 @@
 ```bash
 cargo build
 
-# 用法：miniRtspServer [video_file] [audio_file]
+# 位置参数（向后兼容）：miniRtspServer [video_file] [audio_file]
 ./target/debug/miniRtspServer test.h265 test.aac
 ./target/debug/miniRtspServer test.h264 test.wav
 ./target/debug/miniRtspServer test.h265          # 只发视频
+
+# 命名参数
+./target/debug/miniRtspServer --bind 127.0.0.1 --port 8554 \
+    --user admin --password 123456 --realm "rust rtsp-server" \
+    --video test.h265 --audio test.aac --timeout 60
 ```
 
-不传视频文件时，默认路径是：
+`--help` 列出全部选项。不传视频路径时默认用：
 
 ```text
 $HOME/coder/rust/miniRtspServer/test.h265
@@ -90,15 +95,20 @@ $HOME/coder/rust/miniRtspServer/test.h265
 
 服务器启动时会：
 
-1. 通过 UDP `connect("8.8.8.8:80")` 获取本机出口 IP；
-2. 监听 `<本机IP>:5544`；
-3. 如果机器没有到 `8.8.8.8` 的路由，会打印 `get local ip failed` 后退出。
+1. 若未指定 `--bind`，通过 UDP `connect("8.8.8.8:80")` 获取本机出口 IP；
+2. 监听 `<bind>:<port>`（默认 `5544`）；
+3. 没有默认路由且未给 `--bind` 时，打印 `get local ip failed` 后退出；
+   监听端口被占用等 bind 失败也只记录错误并退出。
 
-所以离线环境、容器里没有默认路由时，需要改 `main.rs` 里的 IP 获取逻辑。
+离线环境/容器里用 `--bind 0.0.0.0` 或具体地址即可，不必改代码。
+
+收到 Ctrl-C / SIGTERM 时会优雅关闭：把所有 Session 置为 `closed`，让 RTCP
+任务发出 BYE，短暂等待后退出。
 
 ### 2.2 客户端地址
 
-认证信息写死在 `rtsp/src/router.rs`：
+认证信息默认值（可用 `--user`/`--password`/`--realm` 覆盖，来自
+`AuthConfig`，经 `Connection` 注入 `Router`，不再写死在 `router.rs`）：
 
 ```text
 用户名：admin
@@ -130,53 +140,56 @@ a=control:track2
 
 ### 2.3 测试命令
 
-这个仓库不是 Cargo workspace，三个包要分别测试：
+根 `Cargo.toml` 加了 `[workspace]`（members `media`、`rtsp`，
+`default-members` 含根包），所以根目录下直接跑就能覆盖三个包：
 
 ```bash
-# 根包：编译、集成入口；没有单元测试
-cargo build
-cargo test                 # 运行 0 个测试
-
-# 媒体层：AU 分组、RTP 打包、音频、SDP
-cd media && cargo test     # 23 passed
-
-# 协议层：请求/响应、Transport、RTP-Info
-cd rtsp && cargo test      # 14 passed
+cargo build --workspace
+cargo test --workspace        # media 69 + rtsp 23 + 根包 0
+cargo clippy --workspace --all-targets
 ```
 
-当前测试基线（已实际运行）：
+也可以单独测某个包（workspace 内 `-p` 可用，或进子目录）：
+
+```bash
+cargo test -p media
+cargo test -p rtsp
+```
+
+当前测试基线：
 
 | 包 | 结果 |
 |---|---|
-| `media` | 23 passed |
-| `rtsp` | 14 passed |
-| 根包 | 0 tests |
+| `media` | 69 passed（含 NALU/ADTS/WAV 流式/SDP/RTP/RTCP 单测） |
+| `rtsp` | 23 passed（请求/响应、Transport、RTP-Info、auth、入站 interleaved 帧） |
+| 根包 | 0 tests（入口与 accept 循环，靠端到端验证） |
 
-编译时仍有一些 warning（如 `unused_mut`、生命周期写法），不影响测试结果。
+CI（`.github/workflows/rust.yml`）用 `cargo build/test --workspace`，因此子包
+测试不再被漏掉。
 
 ---
 
 ## 3. 三个 crate 的分工
 
 ```text
-miniRtspServer/                 根 crate，二进制
-├── src/main.rs                 启动、日志、命令行参数、本机 IP
+miniRtspServer/                 根 crate，二进制；Cargo workspace 根
+├── src/main.rs                 启动、日志、命令行参数、本机 IP、信号处理
 ├── src/server.rs               连接生命周期、RTSP/RTP 任务、TCP/UDP 写路径
 │
 ├── rtsp/                       协议 crate
 │   ├── request.rs              RTSP 请求行/头部解析
 │   ├── response.rs             RTSP 响应序列化
-│   ├── connection.rs           读半端/写半端/Session 的绑定
-│   ├── router.rs               方法分发、认证
+│   ├── connection.rs           读半端、WriterHandle 写任务、Session/AuthConfig 绑定
+│   ├── router.rs               方法分发、认证、Session 校验
 │   ├── handler.rs              OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN
-│   ├── transport.rs            Transport 头解析、UDP 端口对绑定
-│   └── auth.rs                 Basic/Digest
+│   ├── transport.rs            Transport 头解析、UDP 端口对绑定（tokio socket）
+│   └── auth.rs                 Basic/Digest、AuthConfig
 │
 └── media/                      媒体 crate
     ├── session.rs              Session、Track、TrackTransport、SDP 数据源
     ├── sdp.rs                  SDP 结构与序列化
     ├── codec/
-    │   ├── parse.rs            Annex-B NALU 读取
+    │   ├── parse.rs            Annex-B NALU 切分（tokio::fs::File 流式按块读取）
     │   ├── au.rs               NALU → AccessUnit 分组
     │   ├── bitstream.rs        bit reader
     │   └── sps.rs              H.264/H.265 SPS 解析（profile/level、VUI 帧率）
@@ -187,7 +200,7 @@ miniRtspServer/                 根 crate，二进制
     │   └── rtp_audio.rs        音频 RTP 打包
     └── audio/
         ├── source.rs           音频源抽象与扩展名分派
-        ├── wav.rs              WAV 解析、下混、重采样
+        ├── wav.rs              WAV 流式解析、下混、增量重采样
         ├── g711.rs             A-law/µ-law 编解码与文件源
         └── aac.rs              ADTS 解析、AAC-hbr
 ```
@@ -206,12 +219,13 @@ root → media
 
 ## 4. 总体运行时架构
 
-每来一条 RTSP TCP 连接，`Server::run` 会做四件事：
+每来一条 RTSP TCP 连接，`Server::run` 会做五件事：
 
 1. `accept` 连接，拆成读半端和写半端；
-2. 为该连接创建一个 `Session`；
-3. 启动一个 RTSP 请求处理任务；
-4. 启动视频发送任务；如果有音频，再启动音频发送任务。
+2. 把写半端交给一个**专职写任务**，其它任务只向它的 `mpsc` channel 投递完整的 `$` 帧（RTP 按单包投递）；
+3. 创建一个 `Session`（只流式扫描视频参数集，不读整文件）；
+4. 启动一个 RTSP 请求处理任务；
+5. 启动视频发送任务；如果有音频，再启动音频发送任务。
 
 ```text
 +--------------------------------------+
@@ -235,6 +249,7 @@ root → media
 | video task   : RtpSinkH264/H265 --> send_rtp --> TCP interleaved                 |
 | audio task   : RtpSinkAudio     --> send_rtp --> TCP / UDP                       |
 | rtcp task    : every 5s --> SR + SDES --> TCP rtcp channel / UDP rtcp port       |
+| writer task  : mpsc<Vec<u8>> --> write_all(OwnedWriteHalf)，所有写操作串行化     |
 |                                                                                  |
 +----------------------------------------------------------------------------------+
 ```
@@ -256,27 +271,44 @@ root → media
 - `TEARDOWN` 把状态置为 `closed`，发送任务退出；
 - 发送任务从 `Session` 读取每个 track 的 sink 和 transport。
 
-### 4.2 写端为什么要加锁
+### 4.2 写端为什么用一个专职写任务
 
-TCP 模式下，RTSP 响应和 RTP 数据都写同一个 `OwnedWriteHalf`：
+TCP 模式下，RTSP 响应、RTP、RTCP 都写同一个 `OwnedWriteHalf`：
 
 ```text
 RTSP 200 OK
 $ <channel> <len> <RTP packet>
 ```
 
-如果两边同时写，会交错成非法数据。因此 `server.rs` 用：
+如果多个任务直接写，会交错成非法数据。旧实现用
+`Arc<tokio::sync::Mutex<OwnedWriteHalf>>` 串行化，但锁会跨 `write_all().await`
+持有：一个视频 AU 正在写时，RTSP 响应必须排队等锁（队头阻塞），连接多、
+带宽小时尤其明显。
+
+现在改为**单一 writer 任务**（`rtsp/src/connection.rs::WriterHandle`）：
 
 ```rust
-Arc<tokio::sync::Mutex<OwnedWriteHalf>>
+let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256); // 256 个 RTP 包，≤354KiB
+tokio::spawn(async move {
+    while let Some(buf) = rx.recv().await {
+        if write_half.write_all(&buf).await.is_err() { break; }
+    }
+});
 ```
 
-所有写操作都必须先拿锁。这带来两个直接结果：
+- 其它任务只 `writer.send(bytes).await` 投递**一个完整 `$` 帧**，从不直接碰 socket；
+- TCP 的 RTP 路径按**单个 RTP 包**投递，而不是整个 AU：队列容量按消息条数
+  计算，如果把关键帧 AU 作为一条消息，256 条积压会放大到几十甚至几百 MB；
+  单包投递后上界是
+  `256 × (1400 payload + 12 RTP 头 + 4 interleaved 头) = 362,496B ≈ 354KiB`；
+  其中 1400 是保守的 payload 上限：以太网 MTU 1500 − IPv4 头 20 − UDP 头 8
+  = 1472，再减 RTP 头 12 后理论上限 1460，取 1400 留 60 字节给 IP 选项、
+  PPPoE/VPN 等封装；它不是路径 MTU 探测结果；
+- 帧之间天然不会交错；channel 满时 `send` 背压，挡住过快的生产者；
+- 没有跨任务锁，RTSP 响应和 RTP 只按投递顺序（FIFO）写，不再互相等锁；
+- writer 任务因写失败退出后，所有 `send` 立刻拿到 `BrokenPipe`，发送任务停止。
 
-- RTSP 响应可能被一个大的视频 AU 写操作短暂阻塞；
-- 一个 AU 的所有 RTP 包会作为一个 `Vec<u8>` 一次性 `write_all`，不会和 RTSP 响应交错。
-
-UDP 模式不共享 TCP 写端。sink 只产生裸 RTP 包：TCP 由 `InterleavedOutput` 加 `$` 头，UDP 由 `PacketBuffer` 收集后逐包 `send_to`，不再先拼 `$` 帧再拆掉。
+UDP 模式不共享 TCP 写端。sink 只产生裸 RTP 包：TCP 由 `InterleavedOutput` 加 `$` 头后投递 writer；UDP 由 `PacketBuffer` 收集后用 `tokio::net::UdpSocket::send_to` 逐包 `.await` 发出。
 
 ### 4.3 `OwnedWriteHalf` 是什么
 
@@ -306,20 +338,14 @@ let (read_half, write_half) = stream.into_split();
    - 读半端给 `BufReader::read_line` 解析 RTSP；
    - 写半端给 `AsyncWriteExt::write_all` 写响应和 RTP。
 
-4. **为什么还要 `Arc<Mutex<..>>`**
-   写半端有四个潜在生产者：RTSP 响应、视频 RTP、音频 RTP、RTCP。它们在不同任务里，都需要 `&mut self` 才能 `write_all`，所以包一层 `tokio::sync::Mutex`：
-
-   ```rust
-   Arc<tokio::sync::Mutex<OwnedWriteHalf>>
-   ```
-
-   用 tokio 的 Mutex 而不是 `std::sync::Mutex`，是因为锁要跨 `.await` 持有；标准库 Mutex 的 guard 不是 `Send`，跨 await 会编译失败。
+4. **为什么交给专职写任务**
+   写半端有四个潜在生产者：RTSP 响应、视频 RTP、音频 RTP、RTCP。它们在不同任务里，都需要 `&mut self` 才能 `write_all`。与其让四个任务抢一把跨 `await` 的锁，不如把 `OwnedWriteHalf` move 进唯一的 writer 任务，其余任务只持有 `mpsc::Sender<Vec<u8>>`（`WriterHandle` 可 `Clone`）。这样既没有锁竞争，也不存在 guard 跨 await 的 `Send` 问题。
 
 5. **`write_all` 不保证消息边界**
-   它只保证“要么写完，要么报错”。RTP interleaved 帧 `$ <channel> <len> ...` 必须整帧一次写入，否则可能和 RTSP 响应字节交错。当前实现先把一个 AU（或一个音频帧）的所有包拼进同一个 `Vec<u8>`，再在一次锁内 `write_all`，就是为了这个。
+   它只保证“要么写完，要么报错”。RTP interleaved 帧 `$ <channel> <len> ...` 必须整帧一次写入，否则可能和其它帧的字节交错。当前实现为每个 RTP 包单独拼一条 `$` 帧、作为一条 channel 消息投递，writer 对每条消息调用一次 `write_all`。不要按 AU 聚合：队列按消息条数限容，整 AU 消息会把内存放大 256 倍。
 
 6. **关闭语义**
-   `TEARDOWN` 只停发送任务；真正的连接关闭发生在客户端断开或任务退出、半端被 drop 时。读半端读到 `Ok(0)` 就表示对端关闭，`handle_client` 直接返回。
+   `TEARDOWN` 只停发送任务；真正的连接关闭发生在客户端断开或任务退出、半端被 drop 时。读半端读到 `Ok(0)` 就表示对端关闭，`handle_client` 返回；随后 `Session::teardown()` 把 `closed` 广播给所有发送任务，任务退出并 drop 自己的 `WriterHandle`，channel 关闭后 writer 任务也随之结束。
 
 ---
 
@@ -332,25 +358,34 @@ let (read_half, write_half) = stream.into_split();
 ```text
 listener.accept()
   ├─ stream.into_split()
-  ├─ writer = Arc<AsyncMutex<OwnedWriteHalf>>
-  ├─ (tx_play, _rx) = watch::channel(false)
-  ├─ session = Session::new(..., tx_play)
+  ├─ writer = WriterHandle::spawn(write_half)      // 单一写任务 + mpsc
+  ├─ (tx_play, _rx) = watch::channel(PlayState::default())
+  ├─ session = Session::new(..., tx_play, timeout).await   // 失败则只断这条连接
   ├─ has_audio = session.has_audio()
-  ├─ spawn handle_client(Connection)
+  ├─ spawn handle_client(Connection)              // 结束/超时后 teardown + 注销
   ├─ spawn run_track(session, writer, Track::Video)
-  └─ if has_audio: spawn run_track(session, writer, Track::Audio)
+  ├─ if has_audio: spawn run_track(session, writer, Track::Audio)
+  └─ spawn run_rtcp(session, writer)
 ```
 
-`Session::new` 在连接建立时就会：
+`Session::new` 是 **async** 的，在连接建立时就会：
 
-- 打开视频文件，解析 SPS/PPS 或 VPS/SPS/PPS；
+- 用 `NaluIterator` 流式扫描视频文件开头，收集 SPS/PPS 或 VPS/SPS/PPS，
+  不会把整个文件读进内存；
 - 根据参数集判断 H.264 还是 H.265；
-- 创建对应的视频 `RtpSink`；
-- 如果传了音频文件，打开音频源，创建 `RtpSinkAudio`；
+- 创建对应的视频 `RtpSink`，sink 只保存文件路径，PLAY 后按块流式读取；
+- 如果传了音频文件，打开音频源（AAC/WAV/G.711/PCM 都按块流式读取），
+  创建 `RtpSinkAudio`；
 - 生成 session id（10 位数字）。
 
 注意：**参数集解析和音频源是在连接建立时完成的，不是在 PLAY 时。**
-视频发送任务在 PLAY 之后还会重新打开一次视频文件，创建独立的 `AuIterator`。
+任何一步失败（文件不存在、没有参数集）都返回 `io::Result::Err`，accept 循环
+只记录日志并断开这条连接，不再 `unwrap()` panic 整个进程。
+
+视频流全程只保留一个读缓冲：`NaluIterator` 每次从 `tokio::fs::File` 读一块，
+在缓冲里拼出完整 NALU 后就交给上层；NALU 可以跨多次 `read`，长度不受块大小
+限制。循环播放时 `seek(0)` 回到文件头。这样内存占用与视频文件大小无关，长
+录像也能直接作为源。
 
 ### 5.2 典型 RTSP 流程
 
@@ -384,13 +419,15 @@ listener.accept()
 关键顺序在 `router.rs`：
 
 ```rust
-let resp = handler.handle(&req);
-resp.send_response(...).await;
-
+let text: String = handler.handle(&req).into();
+writer.send(text.into_bytes()).await;   // 先把响应投递进 writer 队列
 if matches!(req.method, Method::Play) {
-    session.play();       // 先写 PLAY 响应，再放行 RTP
+    session.play();                     // 再放行 RTP
 }
 ```
+
+writer 任务按 channel 的 FIFO 顺序写，所以 `200 OK` 一定先于 PLAY 之后的第一个
+RTP 帧写出。
 
 如果先 `play()` 再写响应，RTP 可能抢在 `200 OK` 前面到达，客户端会认为流没有建立。
 
@@ -401,10 +438,14 @@ if matches!(req.method, Method::Play) {
 这意味着：
 
 - 同一个客户端建立两条 TCP 连接，会得到两个独立 Session；
-- `SETUP`/`PLAY` 里的 `Session` 头目前只用于回显，没有做校验；
-- 没有 session 超时清理，`timeout=60` 只是写在响应里。
-
-对单客户端播放足够，但不是完整的 RTSP 会话管理。
+- 服务器不接受“拿别人连接上的 Session id”来操作：`SETUP` 以外的
+  请求会校验 `Session` 头（只取分号前的 id），不匹配返回 `454 Session Not Found`；
+- 每条连接有**空闲超时**（默认 60s，`--timeout` 可配）。超时规则：
+  - 未播放/暂停：`read_request` 用 `tokio::time::timeout` 包住，超时即
+    `teardown()` 并断开——客户端没有保活请求就会被清理；
+  - 播放中：客户端本来只收 RTP/RTCP、不发 RTSP 请求，因此**不计空闲超时**，
+    否则正常播放满一个 timeout 就会被服务端踢掉；对端真正断开时
+    `read_line` 返回 `Ok(0)`，照常清理。
 
 ---
 
@@ -416,15 +457,17 @@ if matches!(req.method, Method::Play) {
 |---|---|---|
 | `session_name` | `&str` | 固定 `"session"` |
 | `session_id` | `String` | 10 位随机数字，SETUP 响应回显 |
-| `sinks` | `HashMap<String, Arc<Mutex<Box<dyn RtpSink>>>>` | 每路媒体的 sink，key 为 `"video"` / `"audio"` |
+| `sinks` | `HashMap<String, Arc<tokio::sync::Mutex<Box<dyn RtpSink>>>>` | 每路媒体的 sink，key 为 `"video"` / `"audio"` |
 | `audio_info` | `Option<AudioTrackInfo>` | 音频编码、采样率、payload type、fmtp |
 | `fmtps` | `HashMap<String, Fmtp>` | SDP 用的 H.264/H.265/AAC 参数 |
 | `rtpmaps` | `HashMap<String, RtpMap>` | 预留的 rtpmap 表（当前 SDP 生成未使用） |
-| `video_file` / `audio_file` | `Option<Arc<String>>` | 文件路径 |
+| `video_file` | `Option<Arc<String>>` | 视频文件路径（sink 播放时用 `tokio::fs::File` 流式读取） |
+| `audio_file` | `Option<Arc<String>>` | 音频文件路径（音频源自己按块流式读取） |
 | `track_urls` | `HashMap<String, String>` | SETUP 时客户端使用的 track URL，PLAY 的 RTP-Info 要用 |
 | `transports` | `HashMap<String, TrackTransport>` | 每个 track 协商出的 TCP/UDP 方式 |
 | `peer_ip` | `IpAddr` | RTSP TCP 连接的对端 IP，UDP 发送目标 |
-| `tx_play` | `watch::Sender<bool>` | PLAY/TEARDOWN 状态广播 |
+| `tx_play` | `watch::Sender<PlayState>` | PLAY/PAUSE/TEARDOWN 状态广播 |
+| `timeout` | `Duration` | 连接空闲超时，SETUP/PLAY/TEARDOWN 的 `Session: ...;timeout=` 引用 |
 
 ### 6.1 Track 判定
 
@@ -537,13 +580,15 @@ PAUSE 只把 `PlayState` 置为 `paused`，发送任务停在原地、不消费 
 流程在 `Router::route`：
 
 1. 如果请求带 `Authorization`：
-   - `Basic`：Base64 解出 `user:pass`，和 `admin`/`123456` 比较；
-   - `Digest`：用 MD5 计算 HA1/HA2/response，和客户端值比较；
-   - 其它 scheme：`todo!()`，会 panic。
+   - `Basic`：Base64 解出 `user:pass`，和 `AuthConfig`（由启动参数注入）比较；
+   - `Digest`：用 MD5 计算 HA1/HA2/response（realm 取 `AuthConfig.realm`），和客户端值比较；
+   - 其它 scheme / 解析失败 / 缺字段：按认证失败处理。
 2. 如果没有 `Authorization` 且方法不是 `OPTIONS`：
    - 返回 `401 Unauthorized`，附带 `WWW-Authenticate: Digest ...`。
 3. 认证失败：
-   - 只打日志，**不返回响应**，客户端会一直等到超时。
+   - 统一返回 `401`（不再只打日志让客户端挂起），连接保持，客户端可带凭据重试。
+4. 日志里 `Authorization` 头在 debug 输出中被替换为 `<redacted>`，
+   info 级别只打 method + URL。
 
 Digest 的当前实现只验证 `response`，没有校验：
 
@@ -605,26 +650,29 @@ RTP/AVP;unicast;client_port=5000-5001;server_port=P-P+1;ssrc=...
 
 ```text
 客户端                                          服务端
-  |                                                |
-  | SETUP track1                                   |
-  | Transport: RTP/AVP;unicast;client_port=5000-5001
-  |----------------------------------------------->|
-  |                              parse_transport()  -> ParsedTransport::Udp
-  |                              build_udp_transport(5000, 5001)
-  |                                bind_udp_pair():
-  |                                  bind 0.0.0.0:0     -> P
-  |                                  bind 0.0.0.0:P+1   -> RTCP
-  |                              Session.transports["video"] = Udp { .. }
-  |                                                |
-  |<-----------------------------------------------|
-  | 200 OK                                         |
-  | Transport: RTP/AVP;unicast;client_port=5000-5001;
-  |            server_port=P-P+1;ssrc=12345678     |
-  |                                                |
-  | PLAY                                           |
-  |----------------------------------------------->|
-  |<===============================================| RTP  从 P   发往 client_ip:5000
-  |<===============================================| RTCP 从 P+1 发往 client_ip:5001
+  | SETUP track1                                     |
+  | Transport: RTP/AVP;unicast;                      |
+  |            client_port=5000-5001                 |
+  |------------------------------------------------->|
+  | parse_transport()  -> Udp                        |
+  | build_udp_transport(5000, 5001)                  |
+  |   bind_udp_pair():                               |
+  |     bind 0.0.0.0:0    -> P                       |
+  |     bind 0.0.0.0:P+1  -> RTCP                    |
+  | Session.transports["video"]                      |
+  |   = Udp { rtp: P, rtcp: P+1 }                    |
+  |                                                  |
+  |<-------------------------------------------------|
+  | 200 OK                                           |
+  | Transport: RTP/AVP;unicast;                      |
+  |            client_port=5000-5001;                |
+  |            server_port=P-P+1;ssrc=1234           |
+  |                                                  |
+  | PLAY                                             |
+  |------------------------------------------------->|
+  |<-------------------------------------------------|
+  | RTP   从 P    发往 client_ip:5000                |
+  | RTCP  从 P+1  发往 client_ip:5001                |
 ```
 
 谁负责什么：
@@ -643,7 +691,7 @@ RTP/AVP;unicast;client_port=5000-5001;server_port=P-P+1;ssrc=...
 - **`client_port=0` 被拒绝**：返回 461。这是为了兼容“先占位、后补端口”的客户端写下的占位值，但当前实现没有实现延迟绑定（late binding）。
 - **每个 track 一对独立端口**：视频 SETUP 和音频 SETUP 各自调用一次 `build_udp_transport`，得到两组 `server_port`。
 - **RTP 源端口 = `server_port`**：客户端通常按 `server_port` 过滤；某些 NAT 场景下需要 symmetric RTP（从收到包的端口回发），当前实现没有做。
-- **RTCP socket 已就绪**：`server_rtcp_port` 已绑定，SR/SDES/BYE 从这里发往 `client_rtcp_port`；但客户端发来的 RR 不会被读取。
+- **RTCP socket 已就绪**：`server_rtcp_port` 已绑定，SR/SDES/BYE 从这里发往 `client_rtcp_port`；客户端发来的 RR 会被读循环完整消费，但内容不解析。
 
 改动端口相关行为时要同步改三处：`transport.rs`（解析/分配）、`handler.rs`（返回 Transport 头）、`server.rs`（发送目标）。
 
@@ -698,8 +746,8 @@ url=rtsp://host/track1;seq=0;rtptime=0,url=rtsp://host/track2;seq=0;rtptime=0
 这是整个项目最值得读的部分。
 
 ```text
-File
-  │  NaluIterator（按 Annex-B start code 切 NALU）
+File（tokio::fs::File 按块流式读取）
+  │  NaluIterator（跨块拼 NALU，按 Annex-B start code 切分）
   ▼
 Vec<u8> NALU 流
   │  AuIterator（按“一幅图像的第一个 slice”分组）
@@ -718,19 +766,23 @@ RTP packet（单个 NAL 或 FU 分片）
 
 ### 8.1 NALU 读取：`codec/parse.rs`
 
-`NaluIterator` 的逻辑（增量缓冲）：
+`NaluIterator` 的逻辑（流式）：
 
-1. 每次 `read` 一小块（`READ_CHUNK = 64KB`）追加到累积缓冲；
-2. 在缓冲里找 `00 00 01` 或 `00 00 00 01`：
-   - 有下一个 start code：切出中间的字节作为一个 NALU，`drain` 已消费部分
-     （保留下一个 start code）；
-   - 只有 start code 但还没读到下一个：继续 `read` 追加，直到凑齐；
-3. 文件结束：
-   - `infinite = true`：回到文件开头继续；
+1. `NaluIterator::open()` 用 `tokio::fs::File::open` 打开文件，只保留一个
+   64 KiB 的读缓冲，不读整文件；
+2. 每次 `next_nalu()` 在累积缓冲里找 `00 00 01` 或 `00 00 00 01`：
+   - 有下一个 start code：切出中间的字节作为一条 NALU；
+   - 没有下一个：继续 `read` 追加数据，直到 NALU 完整；
+3. 缓冲里连 start code 前缀都没有的字节会被丢弃，避免无 start code 的病态
+   文件无限累积；
+4. 文件结束：
+   - 先把缓冲里最后一条 NALU 吐出；
+   - `infinite = true`：`seek(0)` 回到文件头继续；
    - `infinite = false`：返回 `None`。
 
-NALU 长度无上限（只受内存限制），不再受固定块大小约束；start code 跨
-`read` 边界时，末尾不完整的前缀会留到下一次 `read` 再判定。
+一次 `next_nalu()` 内最多回卷一次：空文件或整段都扫不到 start code 时直接
+返回 `None`，不会忙循环。`Arc<String>` 路径让多个连接共享同一路径，但每个
+sink 打开自己的文件句柄和读缓冲。
 
 它只处理 Annex-B：
 
@@ -744,7 +796,9 @@ NALU 长度无上限（只受内存限制），不再受固定块大小约束；
 
 **已知边界问题**：
 
-- 没有 start code 的文件会不断回卷，形成忙循环（增量缓冲下内存占用已常数化）。
+- 单条 NALU 的长度只受内存限制；超长 NALU（如超大 IDR 帧）会在读缓冲里
+  临时占用对应大小的内存，这是切分完整 NALU 所必需的。
+- 误传非 Annex-B 文件时，回卷一次仍找不到 start code 就结束，不会忙循环。
 
 ### 8.2 AU 分组：`codec/au.rs`
 
@@ -855,7 +909,7 @@ H.265 的 CRA（type 21）是 IRAP，可以作为解码起点，但不会被这�
 
 #### 单个 NAL
 
-如果 `nalu.len() <= 1400`：
+如果 NAL payload `nalu.len() <= RTP_MAX_PAYLOAD_SIZE`（1400）：
 
 ```text
 RTP payload = 原始 NAL（包含 NAL header）
@@ -864,7 +918,7 @@ marker = 该 NAL 是否是 AU 的最后一个 NAL
 
 #### FU-A 分片
 
-如果 NAL 超过 1400 字节：
+如果 NAL payload 超过 1400 字节：
 
 ```text
 每个 RTP 包 payload：
@@ -1023,7 +1077,8 @@ TCP / UDP
 ```rust
 pub trait AudioSource: Send {
     fn info(&self) -> &AudioTrackInfo;
-    fn next_frame(&mut self) -> Option<AudioFrame>;
+    fn next_frame(&mut self)
+        -> Pin<Box<dyn Future<Output = Option<AudioFrame>> + Send + '_>>;
 }
 ```
 
@@ -1061,8 +1116,8 @@ pub struct AudioTrackInfo {
 | 扩展名 | 处理 |
 |---|---|
 | `.aac` / `.adts` | ADTS AAC |
-| `.wav` | 解析 WAV，下混、重采样到 8k，再编码 |
-| `.pcm` / `.raw` | 16-bit little-endian PCM，按 A-law 编码 |
+| `.wav` | 流式解析 WAV，下混、按需重采样到 8k，再编码 |
+| `.pcm` / `.raw` | 8kHz 单声道 16-bit little-endian PCM，按 A-law 编码 |
 | `.alaw` / `.g711a` / `.pcma` | 已编码 A-law 字节 |
 | `.ulaw` / `.g711u` / `.pcmu` | 已编码 µ-law 字节 |
 | 无扩展名 | 看文件头：`RIFF....WAVE` 当 WAV，否则当 16-bit PCM |
@@ -1079,26 +1134,29 @@ pub struct AudioTrackInfo {
   - A-law：`0xD5`
   - µ-law：`0xFF`
 
-WAV 路径：
+WAV 路径（全程流式）：
 
 ```text
-read_wav
-  → parse_wav
+WavStream::open
+  → 扫描 RIFF chunk，只记录 fmt / data 的位置
+  → read_mono：每次从 data 读最多 64 KiB
   → decode_samples（PCM 8/16/24/32、float32、A-law、µ-law）
   → downmix 到单声道
-  → resample 到 8000Hz
+  → LinearResampler（采样率不是 8k 时）
   → encode_alaw / encode_ulaw
   → 按 160 样本切帧
 ```
 
 细节：
 
+- `WavStream` 打开时只读 chunk 头，`data` 前的 `LIST` 等块直接跳过；
+- 每次读 64 KiB 对齐到帧边界，内存在常量级，不随文件增长；
 - `downmix` 是对每个采样点求平均；
-- `resample` 是线性插值，没有抗混叠滤波；
+- `LinearResampler` 是带状态的线性插值，没有抗混叠滤波，跨块保持插值位置；
 - WAV 的 format tag 是 6/7（A-law/µ-law）时，会先解码成 i16，再按原编码重新编码；
 - 普通 PCM/float WAV 默认输出 A-law；
 - 文件长度不是 160 的整数倍时，最后一帧用静音补齐；
-- `infinite = true` 时播放到结尾会回到开头。
+- `infinite = true` 时播放到结尾会 `seek` 回 `data` 起点并重置重采样状态。
 
 ### 9.4 AAC
 
@@ -1133,10 +1191,10 @@ RTP 打包时去掉 ADTS 头，只发 raw AAC，并加 AU header：
 ```text
 +------------------+------------------+------------------+
 | AU-headers-length| AU-size(13)      | AU-Index(3)      |
-| 2 bytes (=16)    | 2 bytes          | 包含在上 2 字节   |
+| 2 bytes (=16)    | 2 bytes          | 包含在上 2 字节  |
 +------------------+------------------+------------------+
-| raw AAC data ...                                         |
-+----------------------------------------------------------+
+| raw AAC data ...                                       |
++------------------+------------------+------------------+
 ```
 
 例如 raw frame 100 字节：
@@ -1239,7 +1297,7 @@ pkt2: seq=2 ts=0     payload=[00 10 5D C0][208B]  marker=1
    如果后续 ADTS 帧的 `number_of_raw_data_blocks_in_frame` 变化，RTP 时间戳会按每帧实际 `samples` 递增，但发送节拍仍按第一帧的 `samples_per_frame`，两者会不一致。
 
 3. **ADTS 解析错误在循环模式下回卷，非循环模式直接停流**
-   循环播放（`infinite = true`）时，`read_frame` 把「干净 EOF」和「尾部半帧/垃圾字节导致的读取或解析错误」都 `seek(0)` 重读一次，跳过尾部脏数据继续循环；只有重读仍失败（如空文件）才返回 `None` 停流。非循环模式仍直接停流。
+   循环播放（`infinite = true`）时，`read_frame` 把「干净 EOF」和「尾部半帧/垃圾字节导致的读取或解析错误」都通过 `seek(0)` 回卷到文件头重读一次，跳过尾部脏数据继续循环；只有重读仍失败（如空文件）才返回 `None` 停流。非循环模式仍直接停流。
 
 4. **WAV 重采样质量一般**
    线性插值适合语音，不适合音乐；44.1k/48k 素材会有混叠。
@@ -1248,7 +1306,7 @@ pkt2: seq=2 ts=0     payload=[00 10 5D C0][208B]  marker=1
    两个文件都 `infinite = true`，各自回到开头；如果时长不同，内容会逐渐错位。
 
 6. **循环点会重放源文件的前导静音**
-   循环回卷 `seek(0)` 回到文件第 1 帧。如果源文件开头带前导静音（AAC 编码器
+   循环回卷到文件头（`seek(0)`）回到第 1 帧。如果源文件开头带前导静音（AAC 编码器
    priming、文件前导静音等），每次循环都会重放这段静音，表现为循环瞬间的
    「卡一下」（`test.aac` 前 9 帧 RMS≈1.4，约 209ms）。这不是丢帧或停流，而是
    源文件内容；属于正常现象，不做跳过处理。
@@ -1341,7 +1399,7 @@ TrackTransport::Tcp { .. } => {
     for packet in packets.packets() {
         out.write_packet(packet)?;
     }
-    writer.lock().await.write_all(&buf).await?;
+    writer.send(buf).await?;   // 投递给专职 writer 任务
 }
 ```
 
@@ -1350,7 +1408,29 @@ TrackTransport::Tcp { .. } => {
 - 一个视频 AU 的所有 RTP 包；
 - 一个音频帧的所有 RTP 包（AAC 分片时多个）。
 
-整个 `buf` 在一次锁内写完。
+整个 `buf` 作为一条 channel 消息，由 writer 任务一次 `write_all` 写完。
+
+反方向也要处理：客户端在 TCP 模式下会插播 `$` 帧（典型是 RTCP RR）。
+读循环在解析请求前先用 `rtsp::connection::try_read_interleaved` 摘掉整帧：
+
+```rust
+async fn read_request(connection: &mut Connection<'_>) -> io::Result<Option<Vec<String>>> {
+    let mut lines = Vec::new();
+    loop {
+        if let Some((channel, payload)) = try_read_interleaved(connection.reader()).await? {
+            log::debug!("ignored inbound interleaved frame: channel={channel}");
+            continue;                    // 帧被消费，继续读真正的请求
+        }
+        // ... read_line 解析请求头
+    }
+}
+```
+
+`try_read_interleaved` 用 `fill_buf()` 只探测第一个字节：不是 `$` 就返回
+`None`，读指针不动，因此不会影响正常请求；是 `$` 就按 `$ <channel>
+<len16> <payload>` 精确消费整帧。半帧 EOF 返回 `UnexpectedEof`，由上层断开
+连接。目前只消费不解析（没有 RR 反馈），但不会再因为二进制字节被当成文本
+而导致 UTF-8 解析失败或请求错位。
 
 ### 11.3 UDP 路径
 
@@ -1359,7 +1439,7 @@ TrackTransport::Udp { rtp_socket, client_rtp_port, .. } => {
     let peer = SocketAddr::new(peer_ip, *client_rtp_port);
 
     for packet in packets.packets() {
-        rtp_socket.send_to(packet, peer)?;
+        rtp_socket.send_to(packet, peer).await?;
     }
 }
 ```
@@ -1371,15 +1451,16 @@ TrackTransport::Udp { rtp_socket, client_rtp_port, .. } => {
 - 服务端源端口是 `server_port`；
 - 每个 RTP 包单独 `send_to`，线上就是裸 RTP；
 - RTCP socket 用于发送 SR/SDES/BYE（§12.5）；
-- `send_to` 是同步调用，在 async task 里执行。
+- 两个 socket 都是 `tokio::net::UdpSocket`：`rtsp/src/transport.rs` 先用
+  `std::net::UdpSocket` 绑定相邻端口并 `set_nonblocking(true)`，再
+  `UdpSocket::from_std` 转成 async，`send_to` 是 `.await`，不会阻塞 worker。
 
 ### 11.4 为什么用 `RtpOutput`
 
-`sink.handle_next` 是同步函数，而 TCP 写端是 `tokio` 的 `OwnedWriteHalf`，必须
-`await` 锁。两者不能直接对接，所以：
+`sink.handle_next` 是同步函数，而写端是 async 的。两者不能直接对接，所以：
 
-- TCP：先把 interleaved 帧收进 `Vec<u8>`，锁外再 async `write_all`；
-- UDP：`std::net::UdpSocket::send_to` 本身是同步的，可以逐包直接发。
+- TCP：先把 interleaved 帧收进 `Vec<u8>`，再作为一条消息投递 writer 任务；
+- UDP：收进 `PacketBuffer`，发送端逐包 async `send_to`。
 
 `RtpOutput` 把“包边界”和“传输 framing”分开，sink 只负责前者。
 
@@ -1476,7 +1557,8 @@ wall_time(RTP) = NTP_sr + (RTP - RTP_sr) / clock_rate
   微秒级差异，可忽略。
 - RTCP 与 RTP 共用 TCP 写锁，SR 到达时刻会有几毫秒抖动；实测视频
   `diff` 在 0–4ms（约 0–360 个 90kHz tick），音频在 0–1 个 tick。
-- 不解析客户端发来的 RR，因此没有基于丢包的拥塞/码率反馈。
+- 不解析客户端发来的 RR，因此没有基于丢包的拥塞/码率反馈（TCP 模式下的
+  入站 `$` 帧会被读循环完整消费，但内容只记 debug 日志，见 §11.2）。
 - NTP 来自系统时钟，而不是播放起点，因此 PLAY 前后的 SR 无法精确表达
   “NPT 0 对应的墙钟”。
 - PAUSE 期间不发 SR；恢复后 `last_sent` 会被新包刷新，不会把暂停时长算进去。
@@ -1549,11 +1631,12 @@ RTP 时间戳是 u32，会回绕：
 | `media/src/rtp/rtp_audio.rs` | G.711 160 步进、AAC 分片与 AU header |
 | `media/src/audio/g711.rs` | 静音/满幅编码、往返误差 |
 | `media/src/audio/aac.rs` | ADTS 头、AudioSpecificConfig、AU header |
-| `media/src/audio/wav.rs` | PCM16 解析、下混/重采样 |
+| `media/src/audio/wav.rs` | RIFF 流式定位、PCM/A-law/µ-law 分块解码、增量重采样 |
 | `media/src/sdp.rs` | H.264 SDP 生成 |
 | `rtsp/src/request.rs` | 方法/版本/请求解析 |
 | `rtsp/src/response.rs` | 响应序列化 |
 | `rtsp/src/transport.rs` | UDP/TCP/multicast/端口对 |
+| `rtsp/src/connection.rs` | 入站 interleaved 帧消费、非 `$` 字节不被误读 |
 | `rtsp/src/handler.rs` | RTP-Info URL 补全 |
 | `rtsp/src/auth.rs` | Digest 头解析 |
 
@@ -1606,15 +1689,17 @@ RUST_LOG=debug ./target/debug/miniRtspServer test.h265 test.aac
 2. ~~**PAUSE / ANNOUNCE 会 panic**~~ **已解决**
    PAUSE 已实现（停发可恢复）；ANNOUNCE 与未知方法返回 `501`，不再 `todo!()`。
 
-3. **认证失败不返回响应**
-   用户名/密码错误时只打日志，客户端会挂起。
-   另外未知 scheme 和缺失 Digest 字段也会 panic。
+3. ~~**认证失败不返回响应**~~ **已解决**
+   认证失败统一回 `401`；未知 scheme、缺失 Digest 字段按失败处理，不再 panic。
 
-4. **TCP interleaved 入站数据未解析**
-   TCP 模式下客户端可能发送 RTCP RR 或 `$` 帧；当前读循环会把它当 RTSP 文本读，可能阻塞或污染请求解析。
+4. ~~**TCP interleaved 入站数据未解析**~~ **已解决（消费但不解析）**
+   读循环在解析请求前调用 `rtsp::connection::try_read_interleaved`，按
+   `$ <channel> <len16> <payload>` 消费客户端插播的 RTCP RR 等帧；不是 `$`
+   开头的字节原样留给 `read_line`。目前只丢弃并记 debug 日志，还没有 RR
+   反馈逻辑（见 §12.6）。
 
-5. **Session 头不校验**
-   `PLAY`/`TEARDOWN` 不验证 `Session` 是否属于当前连接。
+5. ~~**Session 头不校验**~~ **已解决**
+   `SETUP` 以外的请求校验 `Session`（分号前的 id），不匹配回 `454`。
 
 6. **音视频起播点不一致**
    视频会跳到第一个 IDR，但时间戳重置为 0；音频从文件开头开始。
@@ -1631,9 +1716,9 @@ RUST_LOG=debug ./target/debug/miniRtspServer test.h265 test.aac
 9. **H.265 CRA 不作为起播点**
    只认 IDR；以 CRA 开头的文件可能找不到合法起点。
 
-10. **无 start code 文件会忙循环**
-    `NaluIterator` 读不到任何 start code 时会反复回卷；增量缓冲后内存占用已常数化，
-    但仍是忙循环。
+10. ~~**无 start code 文件会忙循环**~~ **已解决**
+    `NaluIterator` 一次调用内最多回卷一次，整段数据都找不到 start code
+    直接返回 `None`。
 
 11. **AAC 只支持 ADTS AAC-LC**
     HE-AAC/SBR、非 ADTS、多 raw block 的节拍都有问题。
@@ -1649,20 +1734,32 @@ RUST_LOG=debug ./target/debug/miniRtspServer test.h265 test.aac
 
 ### P2：工程质量
 
-15. **文件 I/O 在 async task 中同步执行**
-    `NaluIterator` 的 `read`/`seek`、`AacSource` 的 `read` 都会阻塞当前 tokio worker。
+15. ~~**文件 I/O 在 async task 中同步执行**~~ **已解决**
+    视频用 `tokio::fs::File` 按块流式读取（`NaluIterator`/`AuIterator` 异步化），
+    AAC、WAV、裸 PCM、已编码 G.711 同样按块读取并 `seek` 回起点循环；全程没有
+    阻塞 `read`/`seek`，WAV/PCM 的解码、下混、重采样也改成增量状态机。
 
-16. **UDP `send_to` 是同步调用**
-    在 async task 中执行，极端情况下会阻塞。
+16. ~~**UDP `send_to` 是同步调用**~~ **已解决**
+    RTP/RTCP socket 改为 `tokio::net::UdpSocket`，`send_to` 为 `.await`。
 
-17. **缺少配置**
-    端口、凭据、realm、默认路径都写死。
+17. ~~**缺少配置**~~ **已解决**
+    新增 `--port/--bind/--user/--password/--realm/--video/--audio/--timeout`
+    及 `--help`，同时保留位置参数；凭据/realm 经 `AuthConfig` 注入。
 
-18. **缺少 session 超时/清理**
-    `timeout=60` 只是响应头。
+18. ~~**缺少 session 超时/清理**~~ **已解决**
+    每连接空闲超时（未播放时计时，播放中不计），超时 teardown 并断连；
+    `Session: ...;timeout=` 与 `--timeout` 一致，且不再重复拼接。
 
-19. **缺少优雅关闭和错误恢复**
-    视频文件打不开会在 `Session::new` 里 panic；网络错误只 break 当前任务。
+19. ~~**缺少优雅关闭和错误恢复**~~ **已解决**
+    Ctrl-C/SIGTERM 优雅关闭（广播 closed、发 BYE、退出）；
+    `Session::new` 返回 `Result`，文件打不开只断当前连接；
+    `Mutex` 中毒用 `into_inner` 恢复；writer 任务失败时发送方收到
+    `BrokenPipe` 并停止，不再有写锁队头阻塞。
+
+20. ~~**整文件读入内存**~~ **已解决**
+    `NaluIterator`、`AacSource`、`WavStream`、裸 PCM、已编码 `G711Source`
+    都按块读取，内存占用不再随文件大小增长；仅单块解码结果、重采样器窗口
+    以及单条 NALU/AAC 帧需要临时缓冲（上限几十 KiB 量级）。
 
 ---
 

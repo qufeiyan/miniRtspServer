@@ -3,6 +3,13 @@ name = "miniRtspServer"
 version = "0.1.0"
 edition = "2021"
 
+# 三个 package 组成一个 workspace：根包 + media + rtsp。
+# `default-members` 让根目录下不带 -p 的 `cargo build/test` 覆盖全部三个包，
+# 否则根包不是 virtual workspace，plain `cargo test` 只会跑根包的 0 个测试。
+[workspace]
+members = ["media", "rtsp"]
+default-members = [".", "media", "rtsp"]
+
 [dependencies]
 log = "0.4.0"
 env_logger = "0.11.5"

@@ -1,7 +1,21 @@
-use std::io::{Result, Write};
+use std::future::Future;
+use std::io::{self, Result, Write};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-pub const RTP_MAX_PACKET_SIZE: usize = 1400;
+/// RTP 固定头长度：V/P/X/CC + M/PT + seq + timestamp + SSRC。
+pub const RTP_HEADER_SIZE: usize = 12;
+
+/// 单个 RTP 包 payload 的上限（不含 12 字节 RTP 头）。
+///
+/// 1400 是保守值：以太网 MTU 1500 − IPv4 头 20 − UDP 头 8 = 1472，
+/// 再减 RTP 头 12 后理论上限是 1460；这里留 60 字节余量给 IP 选项、
+/// PPPoE/VPN 等额外封装。它不是路径 MTU 探测结果，IPv6 最小 MTU
+/// （1280）下仍可能偏大。
+pub const RTP_MAX_PAYLOAD_SIZE: usize = 1400;
+
+/// 单个 RTP 包（payload + 固定头）的大小上限，用于估算写队列内存。
+pub const RTP_MAX_PACKET_SIZE: usize = RTP_MAX_PAYLOAD_SIZE + RTP_HEADER_SIZE;
 
 #[derive(Debug, Clone)]
 pub struct RtpPacket {
@@ -64,7 +78,7 @@ impl RtpPacket {
 /// - UDP 用 `PacketBuffer` 收集后逐包 `send_to`。
 ///
 /// 这样 UDP 路径不会先拼一个 `$` 帧再把它拆掉。
-pub trait RtpOutput {
+pub trait RtpOutput: Send {
     fn write_packet(&mut self, packet: &[u8]) -> Result<()>;
 }
 
@@ -106,20 +120,26 @@ impl RtpOutput for PacketBuffer {
 }
 
 /// RTSP TCP interleaved 输出：`$ <channel> <len16> <rtp packet>`。
-pub struct InterleavedOutput<'a> {
+pub struct InterleavedOutput<'a, W: Write + Send + ?Sized> {
     channel: u8,
-    writer: &'a mut dyn Write,
+    writer: &'a mut W,
 }
 
-impl<'a> InterleavedOutput<'a> {
-    pub fn new(channel: u8, writer: &'a mut dyn Write) -> Self {
+impl<'a, W: Write + Send + ?Sized> InterleavedOutput<'a, W> {
+    pub fn new(channel: u8, writer: &'a mut W) -> Self {
         Self { channel, writer }
     }
 }
 
-impl RtpOutput for InterleavedOutput<'_> {
+impl<W: Write + Send + ?Sized> RtpOutput for InterleavedOutput<'_, W> {
     fn write_packet(&mut self, packet: &[u8]) -> Result<()> {
-        let len = packet.len() as u16;
+        // interleaved 头的长度字段是 16 位；超出时宁可报错也不要静默截断。
+        let len = u16::try_from(packet.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RTP packet too large for interleaved framing",
+            )
+        })?;
         self.writer.write_all(&[
             0x24,
             self.channel,
@@ -182,8 +202,12 @@ impl RtpStats {
 pub trait RtpSink: Send {
     /// 产出下一帧的 RTP 包（一帧可能拆成多个包）。
     ///
-    /// 返回 `false` 表示媒体源已经结束。
-    fn handle_next(&mut self, out: &mut dyn RtpOutput) -> bool;
+    /// 返回 `false` 表示媒体源已经结束或读取失败。媒体源是流式文件读取，
+    /// 所以返回一个 boxed future（保持 `Box<dyn RtpSink>` 可用）。
+    fn handle_next<'a>(
+        &'a mut self,
+        out: &'a mut dyn RtpOutput,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
     /// 一帧的播放时长，发送任务用它设置 ticker。
     fn frame_duration(&self) -> Duration;
     /// RTP 时钟频率，RTCP SR 外推用。

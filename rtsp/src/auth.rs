@@ -2,6 +2,34 @@ use base64::{engine::general_purpose, Engine};
 use md5;
 use std::collections::HashMap;
 
+/// 服务器认证配置。由启动参数注入，替代原先写死在 `router.rs` 里的常量。
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    pub username: String,
+    pub password: String,
+    pub realm: String,
+}
+
+impl AuthConfig {
+    pub fn new(
+        username: impl Into<String>,
+        password: impl Into<String>,
+        realm: impl Into<String>,
+    ) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            realm: realm.into(),
+        }
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self::new("admin", "123456", "rust rtsp-server")
+    }
+}
+
 pub enum AuthType {
     Basic(Option<(String, String)>),
     Digest(Option<HashMap<String, String>>), // Digest 认证参数
@@ -44,11 +72,19 @@ pub fn validate_digest_response(
     realm: &str,
     password: &str,
 ) -> bool {
-    // 提取必要参数
-    let username = auth_params.get("username").unwrap();
-    let nonce = auth_params.get("nonce").unwrap();
-    let uri = auth_params.get("uri").unwrap();
-    let client_response = auth_params.get("response").unwrap();
+    // 缺少字段时按认证失败处理，不能 panic。
+    let Some(username) = auth_params.get("username") else {
+        return false;
+    };
+    let Some(nonce) = auth_params.get("nonce") else {
+        return false;
+    };
+    let Some(uri) = auth_params.get("uri") else {
+        return false;
+    };
+    let Some(client_response) = auth_params.get("response") else {
+        return false;
+    };
 
     // 计算 HA1
     let ha1_input = format!("{}:{}:{}", username, realm, password);
