@@ -22,3 +22,7 @@ deps/
 *.swp
 *.swo
 *~
+
+# 在子 crate 目录单独构建时生成的锁文件（workspace 统一用根 Cargo.lock）
+/media/Cargo.lock
+/rtsp/Cargo.lock
