@@ -97,32 +97,36 @@ pub async fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    match ext.as_str() {
-        "aac" | "adts" => Ok(Box::new(AacSource::open(path, infinite).await?)),
+    // 显式标注 trait object，避免 rust-analyzer 把第一个分支的
+    // Box<AacSource> 当成整个 match 的类型（rustc 能自动强制转换，RA 不行）。
+    let source: Box<dyn AudioSource> = match ext.as_str() {
+        "aac" | "adts" => Box::new(AacSource::open(path, infinite).await?),
         // WAV/裸 PCM 同样按块读取，边解码边转换成 G.711 帧。
-        "wav" => Ok(Box::new(G711Source::open_wav(path, infinite).await?)),
-        "pcm" | "raw" => Ok(Box::new(
+        "wav" => Box::new(G711Source::open_wav(path, infinite).await?),
+        "pcm" | "raw" => Box::new(
             G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?,
-        )),
+        ),
         // 已编码的 G.711 直接流式读取，不占整文件内存。
-        "alaw" | "g711a" | "pcma" => Ok(Box::new(
+        "alaw" | "g711a" | "pcma" => Box::new(
             G711Source::open_encoded(path, infinite, AudioCodec::Pcma).await?,
-        )),
-        "ulaw" | "g711u" | "pcmu" => Ok(Box::new(
+        ),
+        "ulaw" | "g711u" | "pcmu" => Box::new(
             G711Source::open_encoded(path, infinite, AudioCodec::Pcmu).await?,
-        )),
+        ),
         _ => {
             // 没有扩展名时按文件头猜：RIFF 开头当 WAV，否则按 16-bit PCM。
             let mut head = [0u8; 12];
             let mut file = tokio::fs::File::open(path).await?;
             let read = file.read(&mut head).await?;
             if read >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
-                Ok(Box::new(G711Source::open_wav(path, infinite).await?))
+                Box::new(G711Source::open_wav(path, infinite).await?)
             } else {
-                Ok(Box::new(
+                Box::new(
                     G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?,
-                ))
+                )
             }
         }
-    }
+    };
+
+    Ok(source)
 }
