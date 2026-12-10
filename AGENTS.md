@@ -4,10 +4,10 @@
 
 - Root package `miniRtspServer` (binary) at `src/` — entrypoint `src/main.rs` → `src/server.rs` (`Server::run`). It is also the workspace root: root `Cargo.toml` has `[workspace]` with `members = ["media", "rtsp"]` and `default-members = [".", "media", "rtsp"]`.
 - `rtsp/` — RTSP protocol: `request`/`response` parsing, `router` → `handler` dispatch, `auth` (basic+digest, `AuthConfig`), `connection` (reader + `WriterHandle` writer task).
-- `media/` — H.264/H.265 bitstream parsing (`codec/`), RTP packetization (`rtp/`), SDP generation, `session`.
+- `media/` — H.264/H.265 bitstream parsing (`codec/`), MPEG-PS demux (`ps.rs`), RTP packetization (`rtp/`), SDP generation, `session`.
 - Root depends on both via path deps.
 
-Flow: `main.rs` parses args, binds `<bind-ip>:<port>` → per-connection `rtsp::router::Router::route` dispatches to a handler → `media::session::Session` feeds NALUs through `RtpSinkH264/H265`, framed by a single writer task (TCP interleaved) or `tokio::net::UdpSocket`.
+Flow: `main.rs` parses args, binds `<bind-ip>:<port>` → per-connection `rtsp::router::Router::route` dispatches to a handler → `media::session::Session` feeds NALUs through `RtpSinkH264/H265`, framed by a single writer task (TCP interleaved) or `tokio::net::UdpSocket`. PS input is demuxed by `media::ps::{PsVideoSource,PsAudioSource}` into the same sinks.
 
 ## Commands
 
@@ -19,7 +19,7 @@ Flow: `main.rs` parses args, binds `<bind-ip>:<port>` → per-connection `rtsp::
 
 ## Test state
 
-- `cargo test --workspace`: `media` 69 pass, `rtsp` 23 pass, root 0 tests (entrypoint covered by end-to-end runs).
+- `cargo test --workspace`: `media` 78 pass, `rtsp` 23 pass, root 0 tests (entrypoint covered by end-to-end runs).
 - Verify end-to-end with `ffprobe`/`ffplay` over both `-rtsp_transport tcp` and `udp`.
 
 ## Runtime options (`src/main.rs`)
@@ -39,6 +39,7 @@ miniRtspServer [video_file] [audio_file]
 - Without `--bind`, the local IP is discovered via UDP connect to `8.8.8.8:80`; the server exits with "get local ip failed" without outbound network. Use `--bind 0.0.0.0` offline.
 - Default video path is `$HOME/coder/rust/miniRtspServer/test.h265` (home-relative, not cwd). Sample streams (`test.h264`, `test.h265`, `testb.h265`) are in the repo root; other `*.h264`/`*.slice` files in the root are untracked scratch data.
 - Video/AAC/WAV/PCM/encoded G.711 files are streamed via `tokio::fs::File` in bounded blocks. Session creation scans video parameter sets and the audio header/first frame (to build SDP); the rest is read incrementally. WAV/PCM decode, downmix and resample incrementally. Playback loops by `seek` back to the start (`data` chunk for WAV).
+- Containers are detected by file header, not extension: a file whose first `00 00 01` is a PS pack header (`0xBA`, optionally after a 40-byte `IMKH` header) goes through `media::ps`. PSM `stream_type` selects H.264 (`0x1B`) / H.265 (`0x24`) and G.711 A/µ (`0x90/0x91`) / ADTS AAC (`0x0F`). PS embedded audio is attached automatically; explicit `--audio` wins. Without PSM, audio is ADTS if a syncword is found, else G.711 A-law. Video PES with `length=0` ends at the next `00 00 01` followed by a byte `>= 0xB9`. PSM descriptor `0x2A` (standard AVC timing and HRD) provides `num_units_in_tick` as a frame-rate fallback when the SPS has no VUI timing info; the trailing Hikvision-specific bytes in that descriptor are ignored.
 - Both TCP interleaved and UDP RTP/RTCP paths exist. `Setup` parses the client's `Transport` and replies with a normalized header (same mode/ports plus `;ssrc=...`); for UDP it binds an adjacent RTP/RTCP port pair with tokio sockets.
 - Still hard-coded: SSRCs (`VIDEO_SSRC`/`AUDIO_SSRC` in `media/src/session.rs`) and SDP `0.0.0.0`. RTP-Info now uses the track URL from SETUP instead of a fixed address.
 - Idle timeout applies only when not playing (a playing client sends no RTSP requests); `Session` ids are validated (`454` on mismatch).

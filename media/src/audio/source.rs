@@ -91,6 +91,11 @@ pub trait AudioSource: Send {
 }
 
 pub async fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn AudioSource>> {
+    // PS 容器里音频和视频复用同一个文件，先按文件头识别，避免依赖扩展名。
+    if crate::ps::is_ps_file(path).await? {
+        return Ok(Box::new(crate::ps::PsAudioSource::open(path, infinite).await?));
+    }
+
     let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())

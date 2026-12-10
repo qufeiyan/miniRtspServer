@@ -21,6 +21,14 @@ impl NaluSource for NaluIterator {
     }
 }
 
+/// 让 `AuIterator<Box<dyn NaluSource>>` 可以直接使用 trait object：
+/// 裸码流文件和 PS 解复用只在构造时不同，AU 分组逻辑完全一致。
+impl NaluSource for Box<dyn NaluSource> {
+    fn next_nalu<'a>(&'a mut self) -> NextNaluFuture<'a> {
+        (**self).next_nalu()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     H264,

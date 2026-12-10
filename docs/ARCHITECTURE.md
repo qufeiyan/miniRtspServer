@@ -40,6 +40,8 @@
 本地 H.264/H.265 Annex-B 文件
         +
 本地音频文件（WAV / PCM / G.711 / ADTS AAC）
+        +
+MPEG-PS 文件（H.264/H.265 + G.711/AAC）
         │
         ▼
 按帧读取 → 按 RTP 打包 → 通过 RTSP 协商出的通道发送
@@ -54,6 +56,7 @@
 |---|---|
 | 视频编码 | H.264、H.265 |
 | 音频编码 | G.711 A-law（PCMA）、G.711 µ-law（PCMU）、AAC（ADTS / AAC-hbr） |
+| 容器 | 裸 Annex-B / ADTS / WAV / PCM，MPEG-PS（PSM 识别音视频编码） |
 | 传输 | RTP/AVP/TCP（interleaved）、RTP/AVP/UDP（unicast） |
 | 认证 | Basic、Digest MD5 |
 | 媒体源 | 文件，循环播放 |
@@ -145,7 +148,7 @@ a=control:track2
 
 ```bash
 cargo build --workspace
-cargo test --workspace        # media 69 + rtsp 23 + 根包 0
+cargo test --workspace        # media 78 + rtsp 23 + 根包 0
 cargo clippy --workspace --all-targets
 ```
 
@@ -160,7 +163,7 @@ cargo test -p rtsp
 
 | 包 | 结果 |
 |---|---|
-| `media` | 69 passed（含 NALU/ADTS/WAV 流式/SDP/RTP/RTCP 单测） |
+| `media` | 78 passed（含 NALU/PS/ADTS/WAV 流式/SDP/RTP/RTCP 单测） |
 | `rtsp` | 23 passed（请求/响应、Transport、RTP-Info、auth、入站 interleaved 帧） |
 | 根包 | 0 tests（入口与 accept 循环，靠端到端验证） |
 
@@ -188,8 +191,9 @@ miniRtspServer/                 根 crate，二进制；Cargo workspace 根
 └── media/                      媒体 crate
     ├── session.rs              Session、Track、TrackTransport、SDP 数据源
     ├── sdp.rs                  SDP 结构与序列化
+    ├── ps.rs                   MPEG-PS 解复用、PS 视频/音频源
     ├── codec/
-    │   ├── parse.rs            Annex-B NALU 切分（tokio::fs::File 流式按块读取）
+    │   ├── parse.rs            Annex-B NALU 切分（NaluScanner + 文件流式读取）
     │   ├── au.rs               NALU → AccessUnit 分组
     │   ├── bitstream.rs        bit reader
     │   └── sps.rs              H.264/H.265 SPS 解析（profile/level、VUI 帧率）
@@ -373,12 +377,14 @@ listener.accept()
 
 `Session::new` 是 **async** 的，在连接建立时就会：
 
-- 用 `NaluIterator` 流式扫描视频文件开头，收集 SPS/PPS 或 VPS/SPS/PPS，
-  不会把整个文件读进内存；
+- 先按文件头判断视频文件是不是 MPEG-PS：是则用 `ps::probe` 扫 PSM 和参数集，
+  得到 H.264/H.265 与内嵌音频编码；不是则走裸流扫描；
+- 用 `NaluIterator`（或 `PsVideoSource`）流式扫描视频开头，收集 SPS/PPS 或
+  VPS/SPS/PPS，不会把整个文件读进内存；
 - 根据参数集判断 H.264 还是 H.265；
-- 创建对应的视频 `RtpSink`，sink 只保存文件路径，PLAY 后按块流式读取；
-- 如果传了音频文件，打开音频源（AAC/WAV/G.711/PCM 都按块流式读取），
-  创建 `RtpSinkAudio`；
+- 创建对应的视频 `RtpSink`，sink 只保存文件路径或 NALU 源，PLAY 后按块流式读取；
+- 如果传了音频文件（或 PS 内嵌音频），打开音频源（AAC/WAV/G.711/PCM 都按块
+  流式读取），创建 `RtpSinkAudio`；
 - 生成 session id（10 位数字）。
 
 注意：**参数集解析和音频源是在连接建立时完成的，不是在 PLAY 时。**
@@ -788,6 +794,10 @@ RTP packet（单个 NAL 或 FU 分片）
 返回 `None`，不会忙循环。`Arc<String>` 路径让多个连接共享同一路径，但每个
 sink 打开自己的文件句柄和读缓冲。
 
+切分逻辑抽在 `NaluScanner` 里：它只负责 `push` 字节、`pop` 完整 NALU，
+`NaluIterator` 负责文件 I/O，`ps::PsVideoSource` 负责喂 PES payload，两者
+共用同一套 start code/trim/EOF 处理。
+
 它只处理 Annex-B：
 
 ```text
@@ -967,8 +977,8 @@ timestamp = timestamp_acc / frame_rate.num;   // 25.75fps → 3495 / 3496 交替
 的速率越走越慢，长期累积成音视频漂移。分数累加让 103 帧恰好回到 360000
 （88×3495 + 15×3496），零累积误差。
 
-`frame_rate` 在 `Session::new` 解析 SPS 时确定；没有 VUI timing info 时回退 25fps。
-同一 AU 内所有 NAL、所有 FU 分片共用一个时间戳。
+`frame_rate` 在 `Session::new` 确定，优先级是：SPS VUI timing info → PS PSM
+的 `0x2A` 描述符 → 默认 25fps。同一 AU 内所有 NAL、所有 FU 分片共用一个时间戳。
 
 ### 8.6 H.265 打包
 
@@ -1037,10 +1047,11 @@ seq  ts    marker  payload
 
 ### 8.8 视频链路的已知限制
 
-1. **无 VUI timing info 时回退 25fps**
-   帧率取自 SPS 的 VUI：H.264 用 `time_scale / (2 * num_units_in_tick)`，
-   H.265 用 `time_scale / num_units_in_tick`。没有 VUI 时用默认 25fps，
-   时间戳步进和发送节拍可能与实际内容不符。
+1. **无帧率信息时回退 25fps**
+   帧率优先取 SPS 的 VUI：H.264 用 `time_scale / (2 * num_units_in_tick)`，
+   H.265 用 `time_scale / num_units_in_tick`。PS 文件可以再用 PSM `0x2A`
+   描述符兜底；两者都没有时用默认 25fps，时间戳步进和发送节拍可能与
+   实际内容不符。
 
 2. **不解析 PTS/DTS**
    AU 按解码顺序输出，时间戳按“第几个 AU”递增。
@@ -1051,6 +1062,69 @@ seq  ts    marker  payload
 
 4. **无 start code 文件会忙循环**
    见 8.1（大 NALU 跨块截断已随增量缓冲修复）。
+
+### 8.9 PS（MPEG-PS）容器
+
+监控录像和 GB28181 常把音视频封在 MPEG-PS 里。`media/src/ps.rs` 只拆容器，
+不重新编码：视频 PES 拼成 Annex-B 后仍走 `AuIterator` / `RtpSinkH264/H265`，
+音频直接产出编码帧交给 `RtpSinkAudio`。
+
+识别方式看文件头，不看扩展名：
+
+```text
+第一个 00 00 01 后面是 0xBA（pack header）→ PS
+海康 40 字节 IMKH 私有头会自动跳过
+```
+
+PSM（`00 00 01 BC`）里的 `stream_type` 决定编码：
+
+| 类型 | stream_type | stream_id |
+|---|---|---|
+| H.264 | 0x1B | 0xE0–0xEF |
+| H.265 | 0x24 | 0xE0–0xEF |
+| G.711 A-law | 0x90 | 0xC0–0xDF |
+| G.711 µ-law | 0x91 | 0xC0–0xDF |
+| ADTS AAC | 0x0F | 0xC0–0xDF |
+
+解析要点：
+
+- 同时兼容 MPEG-2 pack header（14 字节 + stuffing）与 MPEG-1（12 字节）；
+- 视频大帧的 `PES_packet_length` 可能为 0，此时 payload 延伸到下一个
+  `00 00 01` + `>= 0xB9` 的容器起始码。H.264/H.265 NAL 头一定 `< 0x80`，
+  不会误判成容器边界；
+- 普通 PES 去掉 `PES_header_data_length` 指示的可选头后取 payload；
+- PSM 条目以 `es_map_length` 为界，私有尾部字节不会越界解析。
+
+PSM 里的描述符分两类：
+
+| tag | 归属 | 说明 |
+|---|---|---|
+| `0x2A` | 标准 `AVC timing and HRD descriptor`（ISO/IEC 13818-1 Table 2-45 / 2-93） | 32 位 `num_units_in_tick`，`fps = 90000 / (2 × num_units_in_tick) = 45000 / num_units_in_tick`；SPS 无 VUI 时兜底 |
+| `0x40` / `0x41` / `0x80` | User Private（64~255） | BASIC（公司/时间）、DEVICE（设备 ID）、加密信息 |
+| `0x42` / `0x44` | User Private | VIDEO（编码器/宽高等）、VIDEO_CLIP（裁剪框） |
+| `0x43` | User Private | AUDIO（帧长/声道/采样率/码率） |
+
+`0x2A` 末尾的海康扩展字节（宽高 / 8 等）超出标准 7 字节 payload，解析时忽略。
+PES 层的 `PRIVATE_STREAM_1`(`0xBD`) / `PRIVATE_STREAM_2`(`0xBF`) 是私有数据流，
+同样跳过。
+
+`PsReader` 用 `BytesMut` 只保留一个读缓冲和当前 PES：`consume` 是 O(1)，
+PES payload 用 `split_to` 切成 `Bytes` 视图，不复制；音频源跳过视频 PES 时
+只跳不拆。文件多大内存都不涨，循环播放时 `seek(0)` 回到开头并清空 PSM/缓冲。
+`PsVideoSource` 复用了 `parse.rs` 里抽出的 `NaluScanner`；`PsAudioSource` 把
+G.711 按 160 字节（20ms @ 8kHz）切帧，AAC 按 ADTS 帧长切并去掉 ADTS 头。
+
+`Session::new` 的行为：
+
+- 视频文件是 PS 时，用探测到的参数集生成 fmtp，帧率优先 SPS VUI，其次
+  PSM `0x2A` 的 `num_units_in_tick`，都没有才用 25fps；
+- PS 内嵌音频默认自动挂载；
+- 显式 `--audio` 优先于内嵌音频；
+- 没有 PSM 时音频按码流猜：有 ADTS syncword 当 AAC，否则按监控设备最常见的
+  G.711 A-law。
+
+已知限制：不解析 PES 的 PTS/DTS（和裸流一样按 AU 计数）；只取第一条受支持
+的音频流；`PRIVATE_STREAM_1` 等私有数据不解析。
 
 ---
 
@@ -1119,6 +1193,7 @@ pub struct AudioTrackInfo {
 
 | 扩展名 | 处理 |
 |---|---|
+| PS 文件头 | `PsAudioSource`，按 PSM 取 G.711/AAC |
 | `.aac` / `.adts` | ADTS AAC |
 | `.wav` | 流式解析 WAV，下混、按需重采样到 8k，再编码 |
 | `.pcm` / `.raw` | 8kHz 单声道 16-bit little-endian PCM，按 A-law 编码 |
@@ -1646,6 +1721,7 @@ RTP 时间戳是 u32，会回绕：
 | `media/src/audio/g711.rs` | 静音/满幅编码、往返误差、Encoded/WAV/PCM 三种流式 backend、分块切帧与循环 |
 | `media/src/audio/aac.rs` | ADTS 头、AudioSpecificConfig、AU header、分块读取与循环回卷 |
 | `media/src/audio/wav.rs` | RIFF 流式定位、PCM/A-law/µ-law 分块解码、增量重采样 |
+| `media/src/ps.rs` | PS 探测、PES 解析（含 length=0）、H.264/G.711、ADTS AAC、IMKH 私有头、无界 PES 边界、`0x2A` 帧率兜底 |
 | `media/src/sdp.rs` | H.264 SDP 生成 |
 | `rtsp/src/request.rs` | 方法/版本/请求解析 |
 | `rtsp/src/response.rs` | 响应序列化 |
@@ -1666,6 +1742,7 @@ TCP × H.265 × PCMA/PCMU/AAC     可解码
 44.1kHz WAV × TCP/UDP            可解码（增量重采样到 8k）
 裸 PCM（8k/mono/s16le）× TCP/UDP 可解码
 TCP + AAC 连续播放 10 秒         稳定
+PS × H.264 × G.711 × TCP/UDP     可解码（脚本合成 PS，ffprobe/ffmpeg 验证）
 只发视频                          正常
 ```
 
@@ -1723,8 +1800,9 @@ RUST_LOG=debug ./target/debug/miniRtspServer test.h265 test.aac
 
 ### P1：影响播放质量/兼容性
 
-7. **无 VUI 时帧率回退 25fps**
-   SPS 没有 timing info 时，时间戳步进和发送节拍按 25fps 计算，可能与实际内容不符。
+7. **无 VUI 且无 PSM `0x2A` 时帧率回退 25fps**
+   两者都没有 timing info 时，时间戳步进和发送节拍按 25fps 计算，可能与
+   实际内容不符。
 
 8. **不解析 PTS/DTS**
    含 B 帧的 H.264/H.265 文件时间戳会错。

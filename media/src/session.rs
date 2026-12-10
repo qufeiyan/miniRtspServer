@@ -16,6 +16,7 @@ use crate::{
         parse,
         sps::{self, FrameRate},
     },
+    ps,
     rtp::{
         rtp_audio::RtpSinkAudio,
         rtp_h264::RtpSinkH264,
@@ -226,6 +227,8 @@ pub struct Session<'a> {
     /// 视频码流文件路径。sink 用 `tokio::fs::File` 按需流式读取。
     video_file: Option<Arc<String>>,
     audio_file: Option<Arc<String>>,
+    /// PS 容器探测结果；普通裸 H.264/H.265 文件为 `None`。
+    ps_probe: Option<ps::Probe>,
     /// SETUP 时客户端请求的每个 track URL，PLAY 的 RTP-Info 要引用它们。
     track_urls: HashMap<String, String>,
     transports: HashMap<String, TrackTransport>,
@@ -270,12 +273,25 @@ impl<'a> Session<'a> {
             video_frame_rate: FrameRate::default(),
             video_file,
             audio_file,
+            ps_probe: None,
             track_urls: HashMap::new(),
             transports: HashMap::new(),
             peer_ip,
             tx_play,
             timeout,
         };
+
+        // PS 容器要先拆包找到参数集；普通裸流继续走原来的扫描逻辑。
+        if let Some(path) = session.video_file.clone() {
+            session.ps_probe = ps::probe_if_ps(path.as_str()).await?;
+            if let Some(probe) = &session.ps_probe {
+                log::info!(
+                    "PS container detected: video={:?}, audio={:?}",
+                    probe.video.as_ref().map(|video| video.codec),
+                    probe.audio.as_ref().map(|audio| audio.codec)
+                );
+            }
+        }
 
         session.add_fmtp(Track::Video).await?;
 
@@ -287,25 +303,47 @@ impl<'a> Session<'a> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no video file"))?;
         match session.fmtps.get(&String::from(Track::Video)).unwrap() {
             Fmtp::H264(fmtp) => {
-                let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH264::new(
-                    path,
-                    fmtp.payload_type as u8,
-                    clock_rate,
-                    frame_rate,
-                    VIDEO_SSRC,
-                    true,
-                ));
+                let rtp_sink: Box<dyn RtpSink> = if session.ps_probe.is_some() {
+                    let source = ps::PsVideoSource::open(path.as_str(), true).await?;
+                    Box::new(RtpSinkH264::from_source(
+                        Box::new(source),
+                        fmtp.payload_type as u8,
+                        clock_rate,
+                        frame_rate,
+                        VIDEO_SSRC,
+                    ))
+                } else {
+                    Box::new(RtpSinkH264::new(
+                        path,
+                        fmtp.payload_type as u8,
+                        clock_rate,
+                        frame_rate,
+                        VIDEO_SSRC,
+                        true,
+                    ))
+                };
                 session.add_sink(Track::Video, Arc::new(Mutex::new(rtp_sink)));
             }
             Fmtp::H265(fmtp) => {
-                let rtp_sink: Box<dyn RtpSink> = Box::new(RtpSinkH265::new(
-                    path,
-                    fmtp.payload_type as u8,
-                    clock_rate,
-                    frame_rate,
-                    VIDEO_SSRC,
-                    true,
-                ));
+                let rtp_sink: Box<dyn RtpSink> = if session.ps_probe.is_some() {
+                    let source = ps::PsVideoSource::open(path.as_str(), true).await?;
+                    Box::new(RtpSinkH265::from_source(
+                        Box::new(source),
+                        fmtp.payload_type as u8,
+                        clock_rate,
+                        frame_rate,
+                        VIDEO_SSRC,
+                    ))
+                } else {
+                    Box::new(RtpSinkH265::new(
+                        path,
+                        fmtp.payload_type as u8,
+                        clock_rate,
+                        frame_rate,
+                        VIDEO_SSRC,
+                        true,
+                    ))
+                };
                 session.add_sink(Track::Video, Arc::new(Mutex::new(rtp_sink)));
             }
             Fmtp::Aac(_) => {
@@ -316,7 +354,21 @@ impl<'a> Session<'a> {
             }
         }
 
-        if let Some(audio_file) = session.audio_file.clone() {
+        // PS 文件里的音频默认随视频一起推；显式 --audio 则覆盖它。
+        let embedded_audio = session
+            .ps_probe
+            .as_ref()
+            .and_then(|probe| probe.audio.as_ref())
+            .is_some();
+        let audio_file = session.audio_file.clone().or_else(|| {
+            if embedded_audio {
+                session.video_file.clone()
+            } else {
+                None
+            }
+        });
+
+        if let Some(audio_file) = audio_file {
             match open_audio_source(audio_file.as_ref(), true).await {
                 Ok(source) => {
                     let info = source.info().clone();
@@ -369,98 +421,162 @@ impl<'a> Session<'a> {
     }
 
     async fn add_fmtp(&mut self, track: Track) -> io::Result<()> {
-        match track {
-            Track::Video => {
-                let path = self
-                    .video_file
-                    .as_ref()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no video file"))?;
-                match parse::parse_parameter_sets(path.as_str()).await? {
-                    parse::ParameterSet::H264 { sps, pps } => {
-                        match sps::parse_h264_sps(&sps) {
-                            Some(info) => {
-                                if let Some(fps) = info.fps {
-                                    self.video_frame_rate = fps;
-                                } else {
-                                    log::warn!(
-                                        "H.264 SPS has no VUI timing info, use {:.3} fps",
-                                        self.video_frame_rate.fps()
-                                    );
-                                }
-                                log::info!(
-                                    "H.264 SPS: profile={}, level={}, fps={:.3}",
-                                    info.profile_idc,
-                                    info.level_idc,
-                                    self.video_frame_rate.fps()
-                                );
-                            }
-                            None => log::warn!("parse H.264 SPS failed"),
-                        }
+        if track != Track::Video {
+            return Ok(());
+        }
 
-                        let profile_level_id = if sps.len() >= 4 {
-                            sps[1..4].to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        let h264_fmtp = H264Fmtp {
-                            payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
-                            packetization_mode: 1,
-                            profile_level_id,
-                            sps,
-                            pps,
-                        };
-                        self.fmtps
-                            .insert(String::from(track), Fmtp::H264(h264_fmtp));
-                    }
-                    parse::ParameterSet::H265 { vps, sps, pps } => {
-                        let (profile_id, tier_flag, level_id) = match sps::parse_h265_sps(&sps) {
-                            Some(info) => {
-                                if let Some(fps) = info.fps {
-                                    self.video_frame_rate = fps;
-                                } else {
-                                    log::warn!(
-                                        "H.265 SPS has no VUI timing info, use {:.3} fps",
-                                        self.video_frame_rate.fps()
-                                    );
-                                }
-                                log::info!(
-                                    "H.265 SPS: profile={}, tier={}, level={}, fps={:.3}",
-                                    info.profile_idc,
-                                    info.tier_flag as u8,
-                                    info.level_idc,
-                                    self.video_frame_rate.fps()
-                                );
-                                (Some(info.profile_idc), Some(info.tier_flag), Some(info.level_idc))
-                            }
-                            None => {
-                                log::warn!("parse H.265 SPS failed");
-                                (None, None, None)
-                            }
-                        };
-
-                        let h265_fmtp = H265Fmtp {
-                            payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
-                            profile_id,
-                            tier_flag,
-                            level_id,
-                            vps,
-                            sps,
-                            pps,
-                        };
-                        self.fmtps
-                            .insert(String::from(track), Fmtp::H265(h265_fmtp));
-                    }
-                    parse::ParameterSet::Other => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "no H.264/H.265 parameter sets in video file",
-                        ));
-                    }
+        // PS 容器：参数集已经在探测阶段从 PES payload 里拆出来了。
+        if let Some(video) = self
+            .ps_probe
+            .as_ref()
+            .and_then(|probe| probe.video.as_ref())
+            .cloned()
+        {
+            let psm_fps = video.fps;
+            match video.parameter_sets {
+                parse::ParameterSet::H264 { sps, pps } => {
+                    self.set_h264_fmtp(sps, pps, psm_fps)
+                }
+                parse::ParameterSet::H265 { vps, sps, pps } => {
+                    self.set_h265_fmtp(vps, sps, pps, psm_fps)
+                }
+                parse::ParameterSet::Other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "no H.264/H.265 parameter sets in PS file",
+                    ))
                 }
             }
-            Track::Audio | Track::Uninitialized => {}
+            return Ok(());
+        }
+
+        let path = self
+            .video_file
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no video file"))?;
+        match parse::parse_parameter_sets(path.as_str()).await? {
+            parse::ParameterSet::H264 { sps, pps } => self.set_h264_fmtp(sps, pps, None),
+            parse::ParameterSet::H265 { vps, sps, pps } => {
+                self.set_h265_fmtp(vps, sps, pps, None)
+            }
+            parse::ParameterSet::Other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "no H.264/H.265 parameter sets in video file",
+                ));
+            }
         }
         Ok(())
+    }
+
+    fn set_h264_fmtp(&mut self, sps: Vec<u8>, pps: Vec<u8>, fallback: Option<FrameRate>) {
+        match sps::parse_h264_sps(&sps) {
+            Some(info) => {
+                if let Some(fps) = info.fps {
+                    self.video_frame_rate = fps;
+                } else if let Some(fps) = fallback {
+                    self.video_frame_rate = fps;
+                    log::info!(
+                        "PSM AVC timing-HRD (0x2A) gives {:.3} fps (H.264 SPS has no VUI)",
+                        fps.fps()
+                    );
+                } else {
+                    log::warn!(
+                        "H.264 SPS has no VUI timing info, use {:.3} fps",
+                        self.video_frame_rate.fps()
+                    );
+                }
+                log::info!(
+                    "H.264 SPS: profile={}, level={}, fps={:.3}",
+                    info.profile_idc,
+                    info.level_idc,
+                    self.video_frame_rate.fps()
+                );
+            }
+            None => {
+                if let Some(fps) = fallback {
+                    self.video_frame_rate = fps;
+                    log::info!(
+                        "PSM AVC timing-HRD (0x2A) gives {:.3} fps (parse H.264 SPS failed)",
+                        fps.fps()
+                    );
+                }
+                log::warn!("parse H.264 SPS failed");
+            }
+        }
+
+        let profile_level_id = if sps.len() >= 4 {
+            sps[1..4].to_vec()
+        } else {
+            Vec::new()
+        };
+        let h264_fmtp = H264Fmtp {
+            payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
+            packetization_mode: 1,
+            profile_level_id,
+            sps,
+            pps,
+        };
+        self.fmtps
+            .insert(String::from(Track::Video), Fmtp::H264(h264_fmtp));
+    }
+
+    fn set_h265_fmtp(
+        &mut self,
+        vps: Vec<u8>,
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+        fallback: Option<FrameRate>,
+    ) {
+        let (profile_id, tier_flag, level_id) = match sps::parse_h265_sps(&sps) {
+            Some(info) => {
+                if let Some(fps) = info.fps {
+                    self.video_frame_rate = fps;
+                } else if let Some(fps) = fallback {
+                    self.video_frame_rate = fps;
+                    log::info!(
+                        "PSM AVC timing-HRD (0x2A) gives {:.3} fps (H.265 SPS has no VUI)",
+                        fps.fps()
+                    );
+                } else {
+                    log::warn!(
+                        "H.265 SPS has no VUI timing info, use {:.3} fps",
+                        self.video_frame_rate.fps()
+                    );
+                }
+                log::info!(
+                    "H.265 SPS: profile={}, tier={}, level={}, fps={:.3}",
+                    info.profile_idc,
+                    info.tier_flag as u8,
+                    info.level_idc,
+                    self.video_frame_rate.fps()
+                );
+                (Some(info.profile_idc), Some(info.tier_flag), Some(info.level_idc))
+            }
+            None => {
+                if let Some(fps) = fallback {
+                    self.video_frame_rate = fps;
+                    log::info!(
+                        "PSM AVC timing-HRD (0x2A) gives {:.3} fps (parse H.265 SPS failed)",
+                        fps.fps()
+                    );
+                }
+                log::warn!("parse H.265 SPS failed");
+                (None, None, None)
+            }
+        };
+
+        let h265_fmtp = H265Fmtp {
+            payload_type: RTP_PAYLOAD_TYPE_H26X as u16,
+            profile_id,
+            tier_flag,
+            level_id,
+            vps,
+            sps,
+            pps,
+        };
+        self.fmtps
+            .insert(String::from(Track::Video), Fmtp::H265(h265_fmtp));
     }
 
     pub fn generare_sdp(&self) -> SDP {
@@ -627,6 +743,7 @@ mod tests {
             video_frame_rate: FrameRate::default(),
             video_file: None,
             audio_file: None,
+            ps_probe: None,
             track_urls: HashMap::new(),
             transports: HashMap::new(),
             peer_ip: "127.0.0.1".parse().unwrap(),

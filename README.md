@@ -5,14 +5,17 @@
 ![poweredby](https://img.shields.io/badge/powered%20by-qufeiyan-red)
 
 `miniRtspServer` 是一个使用 Rust 编写的轻量级 RTSP 服务器。它读取本地
-H.264/H.265 视频和音频文件，通过 RTP/RTCP 推送给 RTSP 客户端，适合局域网
-调试、嵌入式演示和流媒体协议学习。
+H.264/H.265 视频和音频文件（含 MPEG-PS 封装），通过 RTP/RTCP 推送给 RTSP
+客户端，适合局域网调试、嵌入式演示和流媒体协议学习。
 
 ## 特性
 
 - **视频**：H.264/H.265，Annex-B 流式解析，支持单 NAL 与 FU-A/FU 分片。
 - **音频**：G.711 A-law/µ-law；AAC（ADTS 输入、AAC-hbr 打包）。WAV、裸 PCM
   会增量解码并转成 G.711。
+- **容器**：裸 Annex-B / ADTS / WAV 等文件，或 MPEG-PS（`.ps`）。PS 按 PSM
+  自动识别 H.264/H.265 与 G.711/AAC，内嵌音频随视频一起推流；SPS 没有 VUI
+  timing info 时用 PSM `0x2A` 描述符兜底帧率。
 - **传输**：TCP interleaved RTP/RTCP，或 UDP RTP + RTCP。
 - **控制**：OPTIONS / DESCRIBE / SETUP / PLAY / PAUSE / TEARDOWN，Basic 与
   Digest 认证，Session 校验与空闲超时。
@@ -58,6 +61,9 @@ miniRtspServer [video_file] [audio_file] [options]
     --user admin --password 123456 \
     --bind 127.0.0.1 --port 8554
 
+# PS 文件：内嵌音视频自动解复用，不需要 --audio
+./target/release/miniRtspServer --video test.ps --bind 127.0.0.1 --port 8554
+
 # TCP / UDP 播放
 ffplay -rtsp_transport tcp "rtsp://admin:123456@127.0.0.1:5544/live"
 ffplay -rtsp_transport udp "rtsp://admin:123456@127.0.0.1:5544/live"
@@ -74,6 +80,12 @@ ffplay -rtsp_transport udp "rtsp://admin:123456@127.0.0.1:5544/live"
 - 支持的音频扩展名：`.aac`/`.adts`、`.wav`、`.pcm`/`.raw`、`.alaw`/
   `.g711a`/`.pcma`、`.ulaw`/`.g711u`/`.pcmu`；无扩展名时按文件头判断
   WAV 或 16-bit PCM。
+- 容器按文件头识别，不依赖扩展名：首个 start code 是 PS pack header
+  （`00 00 01 BA`）时按 MPEG-PS 解复用。PS 内的音频默认自动挂载；显式传
+  `--audio` 时以显式文件为准。没有 PSM 的 PS 音频按 G.711 A-law 处理。
+- PS 帧率优先级：SPS VUI → PSM `0x2A`（AVC timing and HRD）的
+  `num_units_in_tick` → 默认 25fps。`0x2A` 是标准描述符，海康写入的末尾
+  宽高字节属于厂商扩展，解析时忽略。
 
 ## 集成到其他项目
 
@@ -88,7 +100,7 @@ ffplay -rtsp_transport udp "rtsp://admin:123456@127.0.0.1:5544/live"
 cargo test --workspace
 ```
 
-当前基线：`media` 69 个测试、`rtsp` 23 个测试，根包 0 个（入口与 accept
+当前基线：`media` 78 个测试、`rtsp` 23 个测试，根包 0 个（入口与 accept
 循环靠端到端验证）。
 
 更详细的实现解析见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，Tokio

@@ -42,40 +42,25 @@ pub fn find_nalu(data: &[u8]) -> Option<&[u8]> {
 /// 跨多次 read 在累积缓冲里拼完整，长度只受内存限制。
 const READ_CHUNK: usize = 64 * 1024;
 
-/// 按块流式读取 Annex-B 码流，切成 NALU。
+/// 在累积缓冲里按 Annex-B start code 切 NALU。
 ///
-/// 文件全程只保留一个读缓冲，不把整段码流读进内存；循环播放时通过
-/// `seek(0)` 回到文件头。
-pub struct NaluIterator {
-    file: File,
-    /// 已读入但尚未切出 NALU 的累积字节。
+/// 裸码流文件（`NaluIterator`）和 PS 解复用（`ps::PsVideoSource`）共用同一
+/// 套切分逻辑：调用方只需把 ES 字节 `push` 进来，再不停 `pop` 出完整 NALU。
+#[derive(Default)]
+pub(crate) struct NaluScanner {
     buf: Vec<u8>,
-    /// 每次 `read` 用的临时块。
-    read_buf: Vec<u8>,
-    infinite: bool,
-    /// 自上次回卷以来是否产出过 NALU。用于避免「只有 start code / 没有
-    /// start code」的文件在循环模式下无限回卷忙循环。
-    emitted_since_rewind: bool,
 }
 
-impl NaluIterator {
-    pub async fn open(path: &str, infinite: bool) -> io::Result<Self> {
-        let file = File::open(path).await?;
-        log::info!("NaluIterator opened {}", path);
-        Ok(NaluIterator {
-            file,
-            buf: Vec::new(),
-            read_buf: vec![0; READ_CHUNK],
-            infinite,
-            emitted_since_rewind: false,
-        })
+impl NaluScanner {
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
     }
 
-    /// 从累积缓冲切出一条完整 NALU（有下一个 start code 界定）。无则返回 None。
+    /// 切出一条完整 NALU（有下一个 start code 界定）。无则返回 None。
     ///
     /// 连续的 start code（中间没有 NALU 内容）会被跳过，避免向上层吐出空
     /// NALU 后在 `AuIterator` 里忙循环。
-    fn try_pop_nalu(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
         loop {
             let (first_pos, first_len) = find_start_code(&self.buf, 0)?;
             let nalu_start = first_pos + first_len;
@@ -91,7 +76,7 @@ impl NaluIterator {
 
     /// EOF 时取出缓冲里残留的最后一条 NALU（到缓冲末尾，无下一个 start code），
     /// 并清空缓冲（消费语义）。
-    fn take_tail_nalu(&mut self) -> Option<Vec<u8>> {
+    pub(crate) fn pop_tail(&mut self) -> Option<Vec<u8>> {
         let (first_pos, first_len) = find_start_code(&self.buf, 0)?;
         let nalu_start = first_pos + first_len;
         let nalu = self.buf[nalu_start..].to_vec();
@@ -103,30 +88,68 @@ impl NaluIterator {
         }
     }
 
+    /// 缓冲里连 start code 都没有时，丢弃“不可能成为 start code 前缀”的
+    /// 字节，只保留末尾最多 3 字节，避免无 start code 的病态数据无限累积。
+    pub(crate) fn trim_prefix(&mut self) {
+        if find_start_code(&self.buf, 0).is_none() && self.buf.len() > 3 {
+            let keep = self.buf.len() - 3;
+            self.buf.drain(..keep);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+    }
+}
+
+/// 按块流式读取 Annex-B 码流，切成 NALU。
+///
+/// 文件全程只保留一个读缓冲，不把整段码流读进内存；循环播放时通过
+/// `seek(0)` 回到文件头。
+pub struct NaluIterator {
+    file: File,
+    /// 已读入但尚未切出 NALU 的累积字节。
+    scanner: NaluScanner,
+    /// 每次 `read` 用的临时块。
+    read_buf: Vec<u8>,
+    infinite: bool,
+    /// 自上次回卷以来是否产出过 NALU。用于避免「只有 start code / 没有
+    /// start code」的文件在循环模式下无限回卷忙循环。
+    emitted_since_rewind: bool,
+}
+
+impl NaluIterator {
+    pub async fn open(path: &str, infinite: bool) -> io::Result<Self> {
+        let file = File::open(path).await?;
+        log::info!("NaluIterator opened {}", path);
+        Ok(NaluIterator {
+            file,
+            scanner: NaluScanner::default(),
+            read_buf: vec![0; READ_CHUNK],
+            infinite,
+            emitted_since_rewind: false,
+        })
+    }
+
     /// 读下一条 NALU。EOF 且不循环时返回 `Ok(None)`。
     pub async fn next_nalu(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
-            if let Some(nalu) = self.try_pop_nalu() {
+            if let Some(nalu) = self.scanner.pop() {
                 log::debug!("read NALU of length {}", nalu.len());
                 self.emitted_since_rewind = true;
                 return Ok(Some(nalu));
             }
 
-            // 缓冲里连 start code 都没有：丢弃“不可能成为 start code 前缀”的
-            // 字节，只保留末尾最多 3 字节，避免无 start code 的病态文件无限累积。
-            if find_start_code(&self.buf, 0).is_none() && self.buf.len() > 3 {
-                let keep = self.buf.len() - 3;
-                self.buf.drain(..keep);
-            }
+            self.scanner.trim_prefix();
 
             let bytes_read = self.file.read(&mut self.read_buf).await?;
             if bytes_read == 0 {
                 // EOF：先吐出残留的最后一条 NALU（如有），再处理循环/结束。
-                let tail = self.take_tail_nalu();
+                let tail = self.scanner.pop_tail();
                 if let Some(nalu) = tail {
                     if self.infinite {
                         self.file.seek(std::io::SeekFrom::Start(0)).await?;
-                        self.buf.clear();
+                        self.scanner.clear();
                         self.emitted_since_rewind = false;
                     }
                     return Ok(Some(nalu));
@@ -139,17 +162,18 @@ impl NaluIterator {
                         return Ok(None);
                     }
                     self.file.seek(std::io::SeekFrom::Start(0)).await?;
-                    self.buf.clear();
+                    self.scanner.clear();
                     self.emitted_since_rewind = false;
                     continue;
                 }
                 return Ok(None);
             }
-            self.buf.extend_from_slice(&self.read_buf[..bytes_read]);
+            self.scanner.push(&self.read_buf[..bytes_read]);
         }
     }
 }
 
+#[derive(Debug, Clone)]
 pub enum ParameterSet {
     H264 { sps: Vec<u8>, pps: Vec<u8> },
     H265 { vps: Vec<u8>, sps: Vec<u8>, pps: Vec<u8> },

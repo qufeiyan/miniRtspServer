@@ -90,7 +90,7 @@ fn audio_specific_config(object_type: u8, sample_rate_index: u8, channels: u8) -
     value.to_be_bytes()
 }
 
-fn au_header(size: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn au_header(size: usize) -> io::Result<Vec<u8>> {
     if size == 0 || size > 0x1FFF {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -103,6 +103,34 @@ fn au_header(size: usize) -> io::Result<Vec<u8>> {
     // AU-size(13) + AU-Index(3)，单 AU 时 index 固定 0。
     header.extend_from_slice(&((size as u16) << 3).to_be_bytes());
     Ok(header)
+}
+
+/// 用第一帧 ADTS 头生成 SDP/发送循环所需的音频信息。
+pub(crate) fn track_info_from_adts(first: &AdtsHeader) -> AudioTrackInfo {
+    let config = audio_specific_config(
+        first.object_type,
+        first.sample_rate_index,
+        first.channels,
+    );
+    let fmtp = Fmtp::Aac(AacFmtp {
+        payload_type: AAC_PAYLOAD_TYPE as u16,
+        stream_type: 5,
+        profile_level_id: 1,
+        mode: "AAC-hbr".to_string(),
+        size_length: 13,
+        index_length: 3,
+        index_delta_length: 3,
+        config: config.to_vec(),
+    });
+
+    AudioTrackInfo {
+        codec: AudioCodec::Aac,
+        payload_type: AAC_PAYLOAD_TYPE,
+        clock_rate: first.sample_rate,
+        channels: first.channels,
+        samples_per_frame: first.samples,
+        fmtp: Some(fmtp),
+    }
 }
 
 /// 流式 ADTS 源：只缓冲当前帧，循环播放时 `seek(0)`。
@@ -127,34 +155,11 @@ impl AacSource {
         let first = parse_adts_header(&header)?;
         file.seek(SeekFrom::Start(0)).await?;
 
-        let config = audio_specific_config(
-            first.object_type,
-            first.sample_rate_index,
-            first.channels,
-        );
-        let fmtp = Fmtp::Aac(AacFmtp {
-            payload_type: AAC_PAYLOAD_TYPE as u16,
-            stream_type: 5,
-            profile_level_id: 1,
-            mode: "AAC-hbr".to_string(),
-            size_length: 13,
-            index_length: 3,
-            index_delta_length: 3,
-            config: config.to_vec(),
-        });
-
         Ok(Self {
             reader: BufReader::new(file),
             infinite,
             frames_read: 0,
-            info: AudioTrackInfo {
-                codec: AudioCodec::Aac,
-                payload_type: AAC_PAYLOAD_TYPE,
-                clock_rate: first.sample_rate,
-                channels: first.channels,
-                samples_per_frame: first.samples,
-                fmtp: Some(fmtp),
-            },
+            info: track_info_from_adts(&first),
         })
     }
 

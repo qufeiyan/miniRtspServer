@@ -1,6 +1,6 @@
 use std::{future::Future, io, pin::Pin, sync::Arc, time::{Duration, Instant}};
 use crate::codec::au::{
-    AccessUnit, AuIterator, Codec, FileAuIterator, MAX_START_SKIP_AUS,
+    AccessUnit, AuIterator, Codec, NaluSource, MAX_START_SKIP_AUS,
 };
 use crate::codec::sps::FrameRate;
 use crate::codec::parse::NaluIterator;
@@ -16,9 +16,11 @@ pub struct RtpSinkH265 {
     packet: RtpPacket,
     /// 码流文件路径。AU 迭代器首次播放时用 `tokio::fs::File` 流式打开。
     path: Arc<String>,
+    /// PS 等容器解复用出的 NALU 源；`Some` 时不再打开 `path`。
+    source: Option<Box<dyn NaluSource>>,
     infinite: bool,
     /// 惰性打开的 AU 迭代器，起播时跳到第一个 IDR。
-    au_iter: Option<FileAuIterator>,
+    au_iter: Option<AuIterator<Box<dyn NaluSource>>>,
     /// `skip_to_first_idr` 找到的 IDR，先于迭代器剩余部分发送。
     pending: Option<AccessUnit>,
     packets: u32,
@@ -33,6 +35,45 @@ pub struct RtpSinkH265 {
 
 impl RtpSinkH265 {
     pub fn new(path: Arc<String>, payload_type: u8, clock_rate: u32, frame_rate: FrameRate, ssrc: u32, infinite: bool) -> Self {
+        Self::build(
+            path,
+            None,
+            payload_type,
+            clock_rate,
+            frame_rate,
+            ssrc,
+            infinite,
+        )
+    }
+
+    /// 从 PS 解复用等自定义 NALU 源构造；循环/回卷由 source 自己负责。
+    pub fn from_source(
+        source: Box<dyn NaluSource>,
+        payload_type: u8,
+        clock_rate: u32,
+        frame_rate: FrameRate,
+        ssrc: u32,
+    ) -> Self {
+        Self::build(
+            Arc::new(String::new()),
+            Some(source),
+            payload_type,
+            clock_rate,
+            frame_rate,
+            ssrc,
+            false,
+        )
+    }
+
+    fn build(
+        path: Arc<String>,
+        source: Option<Box<dyn NaluSource>>,
+        payload_type: u8,
+        clock_rate: u32,
+        frame_rate: FrameRate,
+        ssrc: u32,
+        infinite: bool,
+    ) -> Self {
         let sequence_number = 0;
         let timestamp: u32 = 0;
         let packet = RtpPacket::new(payload_type, sequence_number, timestamp, ssrc, false);
@@ -41,6 +82,7 @@ impl RtpSinkH265 {
             frame_rate,
             packet,
             path,
+            source,
             infinite,
             au_iter: None,
             pending: None,
@@ -202,9 +244,12 @@ impl RtpSinkH265 {
         true
     }
 
-    async fn get_au_iter(&self) -> io::Result<FileAuIterator> {
-        let nalu_iter = NaluIterator::open(self.path.as_str(), self.infinite).await?;
-        Ok(AuIterator::new(nalu_iter, Codec::H265))
+    async fn get_au_iter(&mut self) -> io::Result<AuIterator<Box<dyn NaluSource>>> {
+        let source: Box<dyn NaluSource> = match self.source.take() {
+            Some(source) => source,
+            None => Box::new(NaluIterator::open(self.path.as_str(), self.infinite).await?),
+        };
+        Ok(AuIterator::new(source, Codec::H265))
     }
 }
 
