@@ -80,9 +80,10 @@ ffplay -rtsp_transport udp "rtsp://admin:123456@127.0.0.1:5544/live"
 - 支持的音频扩展名：`.aac`/`.adts`、`.wav`、`.pcm`/`.raw`、`.alaw`/
   `.g711a`/`.pcma`、`.ulaw`/`.g711u`/`.pcmu`；无扩展名时按文件头判断
   WAV 或 16-bit PCM。
-- 容器按文件头识别，不依赖扩展名：首个 start code 是 PS pack header
-  （`00 00 01 BA`）时按 MPEG-PS 解复用。PS 内的音频默认自动挂载；显式传
-  `--audio` 时以显式文件为准。没有 PSM 的 PS 音频按 G.711 A-law 处理。
+- 容器按文件头识别，不依赖扩展名：前 64KB 内出现 PS pack header
+  （`00 00 01 BA`，允许前面有私有头）时按 MPEG-PS 解复用。PS 内的音频
+  默认自动挂载；显式传 `--audio` 时以显式文件为准。没有 PSM 的 PS 音频按
+  G.711 A-law 处理。
 - PS 帧率优先级：SPS VUI → PSM `0x2A`（AVC timing and HRD）的
   `num_units_in_tick` → 默认 25fps。`0x2A` 是标准描述符，海康写入的末尾
   宽高字节属于厂商扩展，解析时忽略。

@@ -1072,9 +1072,14 @@ seq  ts    marker  payload
 识别方式看文件头，不看扩展名：
 
 ```text
-第一个 00 00 01 后面是 0xBA（pack header）→ PS
-海康 40 字节 IMKH 私有头会自动跳过
+前 64KB 内出现 00 00 01 BA（pack header）→ PS
+开头的私有头（如海康 40 字节 IMKH）会自动跳过
 ```
+
+不能只看第一个 `00 00 01`：私有头内部也可能含有 `00 00 01` 字节，真正的
+pack header 可能在它后面。裸 Annex-B 不会被误判成 PS，因为 NAL header 的
+`forbidden_zero_bit` 必为 0，`00 00 01` 后不可能是 `0xBA`，且 emulation
+prevention 保证 payload 里不出现 `00 00 01`。
 
 PSM（`00 00 01 BC`）里的 `stream_type` 决定编码：
 

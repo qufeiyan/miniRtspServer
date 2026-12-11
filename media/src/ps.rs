@@ -40,6 +40,9 @@ const MAX_PROBE_PACKETS: usize = 1000;
 /// 每次底层读取的块大小；`fill` 直接读进解析缓冲，不再经过临时块复制。
 const READ_CHUNK: usize = 64 * 1024;
 
+/// `is_ps_file` 扫描的文件头长度：要能跨过私有头找到 PS pack header。
+const PS_DETECT_LEN: usize = 64 * 1024;
+
 const PACK_START_CODE: u8 = 0xBA;
 const SYSTEM_HEADER_START_CODE: u8 = 0xBB;
 const PROGRAM_STREAM_MAP: u8 = 0xBC;
@@ -91,19 +94,25 @@ pub struct AudioProbe {
     pub codec: AudioCodec,
 }
 
-/// 判断文件是否为 PS：第一个 start code 是 pack header（允许前面有
-/// 海康 `IMKH` 之类私有头）。
+/// 判断文件是否为 PS：在文件头里找 PS pack header（`00 00 01 BA`）。
+///
+/// 不能只看第一个 start code：文件开头可能有私有头（如海康 `IMKH`），
+/// 私有头内部也可能出现 `00 00 01` 字节，所以必须找真正的 pack header。
+/// 前 `PS_DETECT_LEN` 字节足够覆盖常见的私有头。
+///
+/// 裸 Annex-B 的 H.264/H.265 不会误判：NAL header 的 forbidden_zero_bit
+/// 必为 0，`00 00 01` 后不可能是 `0xBA`，且 emulation prevention 保证
+/// payload 里不出现 `00 00 01`。
 pub async fn is_ps_file(path: &str) -> io::Result<bool> {
     let mut file = File::open(path).await?;
-    let mut head = [0u8; 4096];
+    let mut head = vec![0u8; PS_DETECT_LEN];
     let read = file.read(&mut head).await?;
-    Ok(first_start_code_is_pack(&head[..read]))
+    Ok(contains_pack_start_code(&head[..read]))
 }
 
-fn first_start_code_is_pack(data: &[u8]) -> bool {
-    find_start_prefix(data)
-        .map(|pos| data.get(pos + 3) == Some(&PACK_START_CODE))
-        .unwrap_or(false)
+fn contains_pack_start_code(data: &[u8]) -> bool {
+    data.windows(4)
+        .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] == PACK_START_CODE)
 }
 
 /// 如果是 PS 文件则探测视频/音频信息；普通裸码流/音频文件返回 `None`。
@@ -1309,6 +1318,24 @@ mod tests {
     async fn imkh_private_prefix_is_skipped() {
         let mut bytes = b"IMKH\x00\x00\x00\x00private-prefix-padding".to_vec();
         bytes.resize(40, 0);
+        bytes.extend_from_slice(&build_ps(
+            &[&[0x67, 0x42, 0x00, 0x1E], &[0x68, 0xCE, 0x3C, 0x80], &[0x65, 0x88]],
+            Some((0x90, &[0xD5; 160])),
+        ));
+        let path = temp_file(&bytes);
+
+        assert!(is_ps_file(path.to_str().unwrap()).await.unwrap());
+        let probe = probe(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(probe.video.unwrap().codec, Codec::H264);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn private_prefix_with_start_code_bytes_is_skipped() {
+        // 私有头内部含 `00 00 01`（但不是 pack header），真正的 pack 在其后。
+        // 旧逻辑只看第一个 start code，会把这种文件误判为非 PS。
+        let mut bytes = b"PRIV\x00\x00\x01\x00tail".to_vec();
         bytes.extend_from_slice(&build_ps(
             &[&[0x67, 0x42, 0x00, 0x1E], &[0x68, 0xCE, 0x3C, 0x80], &[0x65, 0x88]],
             Some((0x90, &[0xD5; 160])),
