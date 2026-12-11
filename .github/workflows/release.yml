@@ -4,13 +4,48 @@ on:
   push:
     tags:
       - 'v*'
+  # 手动触发用于验证构建矩阵；非 tag 触发时只上传 artifact，不创建 Release。
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # 单个平台失败不影响其他平台继续构建，便于一次看到全部结果。
+      fail-fast: false
+      matrix:
+        include:
+          # Linux 静态链接（musl），可直接拷到任意发行版运行。
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+            ext: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+            ext: tar.gz
+          - target: armv7-unknown-linux-musleabihf
+            os: ubuntu-latest
+            cross: true
+            ext: tar.gz
+          # macOS：macos-latest 是 arm64，x86_64 由同一 runner 交叉编译。
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: false
+            ext: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cross: false
+            ext: tar.gz
+          # Windows（MSVC 工具链由 windows-latest 自带）。
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            cross: false
+            ext: zip
 
     steps:
       - uses: actions/checkout@v4
@@ -18,10 +53,59 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
 
-      - name: Build release
-        run: cargo build -r --target x86_64-unknown-linux-musl
+      - name: Install cross
+        if: matrix.cross
+        shell: bash
+        run: |
+          curl -LsSf https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xzf - -C "$HOME/.cargo/bin"
+
+      - name: Build (cross)
+        if: matrix.cross
+        run: cross build --release --target ${{ matrix.target }}
+
+      - name: Build (native)
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          tar -czf "miniRtspServer-${{ matrix.target }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" miniRtspServer
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path "target/${{ matrix.target }}/release/miniRtspServer.exe" `
+            -DestinationPath "miniRtspServer-${{ matrix.target }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: miniRtspServer-${{ matrix.target }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    # 只有 tag 触发才发布；workflow_dispatch 只保留上面的构建产物。
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lh dist
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -29,4 +113,4 @@ jobs:
           name: Release ${{ github.ref_name }}
           draft: false
           prerelease: false
-          files: target/x86_64-unknown-linux-musl/release/miniRtspServer
+          files: dist/*

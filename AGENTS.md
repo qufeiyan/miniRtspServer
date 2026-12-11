@@ -48,7 +48,7 @@ miniRtspServer [video_file] [audio_file]
 ## CI / branches
 
 - `.github/workflows/rust.yml`: `cargo build/test --workspace`, triggers **only on `master`**. Development happens on `dev`, which gets no CI until a PR targets `master`.
-- `.github/workflows/release.yml`: on `v*` tags → builds `x86_64-unknown-linux-musl` static binary and uploads it as the release asset.
+- `.github/workflows/release.yml`: on `v*` tags → builds Linux musl (`x86_64`/`aarch64`/`armv7`), macOS (`x86_64`/`aarch64`) and Windows `x86_64` binaries, uploads `.tar.gz`/`.zip` assets; `workflow_dispatch` only builds artifacts, does not create a Release.
 
 ## Conventions
 
