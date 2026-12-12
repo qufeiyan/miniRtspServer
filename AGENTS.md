@@ -11,11 +11,11 @@ Flow: `main.rs` parses args, binds `<bind-ip>:<port>` → per-connection `rtsp::
 
 ## Commands
 
-- Build / test what CI runs: `cargo build --workspace`, `cargo test --workspace` (from repo root; covers all three packages).
+- Build / test what CI runs: `cargo build --workspace --locked`, `cargo test --workspace --locked` (from repo root; covers all three packages).
 - Per package: `cargo test -p media`, `cargo test -p rtsp`.
 - Focused test: `cargo test -p rtsp <name>`.
-- Clippy: `cargo clippy --workspace --all-targets`.
-- No clippy/rustfmt config and no fmt/clippy CI step. `cargo fmt` at the workspace root now covers `media/` and `rtsp/` too; the tree is not rustfmt-clean, so don't run it wholesale alongside unrelated changes.
+- Clippy: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
+- No custom clippy/rustfmt config; the tree is rustfmt-clean. CI enforces `cargo fmt --all -- --check` and clippy with `-D warnings`; keep repo-wide formatting in its own commit and list it in `.git-blame-ignore-revs`.
 
 ## Test state
 
@@ -47,7 +47,7 @@ miniRtspServer [video_file] [audio_file]
 
 ## CI / branches
 
-- `.github/workflows/rust.yml`: `cargo build/test --workspace`, triggers **only on `master`**. Development happens on `dev`, which gets no CI until a PR targets `master`.
+- `.github/workflows/rust.yml`: on pushes/PRs to `master`, runs build/test with `--locked`, clippy (`-D warnings`) and `cargo fmt --all -- --check`. Trunk-based: short-lived branches go through PRs to `master`; there is no `dev` branch.
 - `.github/workflows/release.yml`: on `v*` tags → builds Linux musl (`x86_64`/`aarch64`/`armv7`), macOS (`x86_64`/`aarch64`) and Windows `x86_64` binaries, uploads `miniRtspServer-<target>.tar.gz` (`.zip` on Windows) assets; `workflow_dispatch` only builds artifacts, does not create a Release. Linux targets are compiled with cross v0.2.5; the other targets build natively.
 
 ## Conventions
