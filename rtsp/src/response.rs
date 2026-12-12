@@ -30,21 +30,21 @@ impl<'a> From<RtspResponse<'a>> for String {
             Some(s) => {
                 format!(
                     "{} {} {}\r\n{}Content-Length: {}\r\n\r\n{}",
-                    &res1.version(),
-                    &res1.status_code(),
-                    &res1.status_text(),
-                    &res1.headers(),
-                    &s.len(),
-                    &res1.body()
+                    res1.version(),
+                    res1.status_code(),
+                    res1.status_text(),
+                    res1.headers(),
+                    s.len(),
+                    res1.body()
                 )
             }
             None => {
                 format!(
                     "{} {} {}\r\n{}\r\n",
-                    &res1.version(),
-                    &res1.status_code(),
-                    &res1.status_text(),
-                    &res1.headers(),
+                    res1.version(),
+                    res1.status_code(),
+                    res1.status_text(),
+                    res1.headers(),
                 )
             }
         }
