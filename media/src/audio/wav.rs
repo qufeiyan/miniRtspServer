@@ -247,18 +247,24 @@ fn decode_pcm(bits: u16, data: &[u8]) -> io::Result<Vec<i16>> {
     match bits {
         8 => Ok(data.iter().map(|&b| ((b as i16) - 128) << 8).collect()),
         16 => Ok(data
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect()),
         24 => Ok(data
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| {
                 // 24-bit little-endian，取高 16 位。
                 i16::from_le_bytes([c[1], c[2]])
             })
             .collect()),
         32 => Ok(data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[2], c[3]]))
             .collect()),
         other => Err(io::Error::new(
@@ -276,9 +282,11 @@ fn decode_float(bits: u16, data: &[u8]) -> io::Result<Vec<i16>> {
         ));
     }
     Ok(data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| {
-            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let f = f32::from_le_bytes(*c);
             (f.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
         })
         .collect())
@@ -524,7 +532,9 @@ mod tests {
 
         let actual = read_all(stream).await;
         let mono: Vec<i16> = interleaved
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| ((f[0] as i32 + f[1] as i32) / 2) as i16)
             .collect();
         assert_eq!(actual, mono);

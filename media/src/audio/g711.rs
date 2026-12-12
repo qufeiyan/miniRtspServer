@@ -229,8 +229,10 @@ impl G711Source {
                 let usable = n / 2 * 2;
                 self.pending.extend(
                     bytes[..usable]
-                        .chunks_exact(2)
-                        .map(|c| encode_sample(codec, i16::from_le_bytes([c[0], c[1]]))),
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| encode_sample(codec, i16::from_le_bytes(*c))),
                 );
                 Ok(n > 0)
             }
