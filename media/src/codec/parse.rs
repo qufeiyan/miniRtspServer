@@ -175,8 +175,15 @@ impl NaluIterator {
 
 #[derive(Debug, Clone)]
 pub enum ParameterSet {
-    H264 { sps: Vec<u8>, pps: Vec<u8> },
-    H265 { vps: Vec<u8>, sps: Vec<u8>, pps: Vec<u8> },
+    H264 {
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+    },
+    H265 {
+        vps: Vec<u8>,
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+    },
     Other,
 }
 
@@ -234,11 +241,7 @@ mod tests {
 
     fn temp_file(bytes: &[u8]) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "nalu_iter_{}_{}.bin",
-            std::process::id(),
-            n
-        ));
+        let path = std::env::temp_dir().join(format!("nalu_iter_{}_{}.bin", std::process::id(), n));
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(bytes).unwrap();
         path

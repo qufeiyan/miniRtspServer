@@ -1,10 +1,14 @@
-use std::{future::Future, io, pin::Pin, sync::Arc, time::{Duration, Instant}};
-use crate::codec::au::{
-    AccessUnit, AuIterator, Codec, NaluSource, MAX_START_SKIP_AUS,
-};
-use crate::codec::sps::FrameRate;
+use crate::codec::au::{AccessUnit, AuIterator, Codec, NaluSource, MAX_START_SKIP_AUS};
 use crate::codec::parse::NaluIterator;
+use crate::codec::sps::FrameRate;
 use crate::rtp::rtp_packet::RtpPacket;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use super::rtp_packet::{RtpOutput, RtpSink, RtpStats, RTP_MAX_PAYLOAD_SIZE};
 
@@ -34,7 +38,14 @@ pub struct RtpSinkH265 {
 }
 
 impl RtpSinkH265 {
-    pub fn new(path: Arc<String>, payload_type: u8, clock_rate: u32, frame_rate: FrameRate, ssrc: u32, infinite: bool) -> Self {
+    pub fn new(
+        path: Arc<String>,
+        payload_type: u8,
+        clock_rate: u32,
+        frame_rate: FrameRate,
+        ssrc: u32,
+        infinite: bool,
+    ) -> Self {
         Self::build(
             path,
             None,
@@ -310,7 +321,14 @@ mod tests {
     use crate::rtp::rtp_packet::PacketBuffer;
 
     fn sink() -> RtpSinkH265 {
-        RtpSinkH265::new(Arc::new(String::new()), 96, 90000, FrameRate::default(), 1, false)
+        RtpSinkH265::new(
+            Arc::new(String::new()),
+            96,
+            90000,
+            FrameRate::default(),
+            1,
+            false,
+        )
     }
 
     /// 解析裸 RTP 包, 返回 (marker, seq, timestamp, payload)

@@ -1,10 +1,10 @@
-use std::collections::HashMap;
 use base64::{engine::general_purpose, Engine};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
-pub struct Bandwidth{
+pub struct Bandwidth {
     modifier: String, // 'CT' or 'AS'
-    value: u16, 
+    value: u16,
 }
 
 impl From<Bandwidth> for String {
@@ -23,8 +23,8 @@ impl From<Bandwidth> for String {
      audio channels.  This parameter may be omitted if the number of
      channels is one provided no additional parameters are needed.  For
      video streams, no encoding parameters are currently specified.
-    
-    example: 
+
+    example:
     a=rtpmap:96 H264/90000\r\n\
     a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
 */
@@ -40,15 +40,13 @@ impl From<RtpMap> for String {
     fn from(rtp_map: RtpMap) -> Self {
         let mut res = format!(
             "{} {}/{}",
-            rtp_map.payload_type,
-            rtp_map.encoding_name,
-            rtp_map.clock_rate
+            rtp_map.payload_type, rtp_map.encoding_name, rtp_map.clock_rate
         );
-        
+
         if !rtp_map.encoding_param.is_empty() {
             res = format!("{}/{}", res, rtp_map.encoding_param);
         }
-        
+
         format!("{res}\r\n")
     }
 }
@@ -90,8 +88,12 @@ pub struct AacFmtp {
 
 impl From<H264Fmtp> for String {
     fn from(fmtp: H264Fmtp) -> Self {
-        let profile_level_id_str = fmtp.profile_level_id
-            .iter().map(|byte| format!("{:02x}", byte)).collect::<Vec<String>>().join("");
+        let profile_level_id_str = fmtp
+            .profile_level_id
+            .iter()
+            .map(|byte| format!("{:02x}", byte))
+            .collect::<Vec<String>>()
+            .join("");
 
         let sps_str = general_purpose::STANDARD.encode(&fmtp.sps);
         let pps_str = general_purpose::STANDARD.encode(&fmtp.pps);
@@ -100,7 +102,7 @@ impl From<H264Fmtp> for String {
             "{} packetization-mode={}; profile-level-id={}; sprop-parameter-sets={},{}",
             fmtp.payload_type, fmtp.packetization_mode, profile_level_id_str, sps_str, pps_str
         );
-        
+
         format!("{}\r\n", h264_fmtp)
     }
 }
@@ -164,7 +166,7 @@ pub struct MediaInfo {
     pub bandwidth: Option<Bandwidth>,
     pub rtpmap: RtpMap,
     pub fmtp: Option<Fmtp>,
-    pub attribute: HashMap<String, String>,  // other attribute.
+    pub attribute: HashMap<String, String>, // other attribute.
 }
 
 impl From<MediaInfo> for String {
@@ -178,9 +180,9 @@ impl From<MediaInfo> for String {
 
         let bandwidth: String = if let Some(bandwidth) = media_info.bandwidth {
             format!("b={}", String::from(bandwidth))
-        }else {
+        } else {
             String::from("")
-        }; 
+        };
 
         let mut res = format!(
             "m={} {} {} {}\r\n{}a=rtpmap:{}",
@@ -204,7 +206,7 @@ impl From<MediaInfo> for String {
         for (k, v) in media_info.attribute {
             res = format!("{res}a={k}:{v}\r\n");
         }
-        
+
         res
     }
 }
@@ -212,7 +214,7 @@ impl From<MediaInfo> for String {
 #[derive(Debug, Clone, Default)]
 pub struct SDP {
     version: u16,
-    
+
     // o=<username> <session id> <version> <network type>
     // <address type> <address>*/
     origin: String,
@@ -220,7 +222,7 @@ pub struct SDP {
     connection: String,
     time: String,
     medias: Vec<MediaInfo>,
-    attribute: HashMap<String, String>,  
+    attribute: HashMap<String, String>,
 }
 
 impl From<SDP> for String {
@@ -230,9 +232,9 @@ impl From<SDP> for String {
             sdp.version, sdp.origin, sdp.session_name, sdp.connection, sdp.time
         );
 
-        for(k, v) in &sdp.attribute {
+        for (k, v) in &sdp.attribute {
             res = format!("{res}a={k}:{v}\r\n");
-        }    
+        }
 
         for media_info in sdp.medias {
             res = format!("{}{}", res, String::from(media_info));
@@ -243,7 +245,12 @@ impl From<SDP> for String {
 }
 
 impl SDP {
-    pub fn new(session_id: String, ip: String, media_info: Vec<MediaInfo>, attribute: Option<HashMap<String, String>>) -> Self {
+    pub fn new(
+        session_id: String,
+        ip: String,
+        media_info: Vec<MediaInfo>,
+        attribute: Option<HashMap<String, String>>,
+    ) -> Self {
         let owner = "-";
         SDP {
             version: 0,
@@ -260,13 +267,13 @@ impl SDP {
 }
 
 #[cfg(test)]
-mod tests{
-    use std::collections::HashMap;
+mod tests {
+    use super::Fmtp;
     use super::H264Fmtp;
     use super::MediaInfo;
-    use super::SDP;
     use super::RtpMap;
-    use super::Fmtp;
+    use super::SDP;
+    use std::collections::HashMap;
 
     #[test]
     fn test_generate_sdp() {
@@ -297,11 +304,15 @@ mod tests{
             attribute,
         };
 
-        let sdp = SDP::new("123455556".to_string(), "10.15.112.58".to_string(), vec![media_info], None);
+        let sdp = SDP::new(
+            "123455556".to_string(),
+            "10.15.112.58".to_string(),
+            vec![media_info],
+            None,
+        );
         // println!("sdp: {}", String::from(sdp));
 
         let target = "v=0\r\no=- 123455556 0 IN IP4 10.15.112.58\r\ns=seminar\r\nc=IN IP4 10.15.112.58\r\nt=0 0\r\nm=video 2007 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1; profile-level-id=104230; sprop-parameter-sets=,\r\na=control:track0\r\n";
         assert_eq!(String::from(sdp), target);
     }
 }
-

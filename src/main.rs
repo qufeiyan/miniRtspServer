@@ -74,10 +74,7 @@ fn parse_args() -> Result<Config, String> {
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("{name} 需要一个值"))
-        };
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} 需要一个值"));
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usage();
@@ -193,11 +190,7 @@ async fn main() {
         socket_addr: socket_addr.clone(),
         video_file: Arc::new(config.video),
         audio_file: config.audio.map(Arc::new),
-        auth: Arc::new(AuthConfig::new(
-            config.user,
-            config.password,
-            config.realm,
-        )),
+        auth: Arc::new(AuthConfig::new(config.user, config.password, config.realm)),
         session_timeout: config.timeout,
     });
 

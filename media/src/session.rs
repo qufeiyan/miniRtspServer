@@ -1,10 +1,4 @@
-use std::{
-    collections::HashMap,
-    io,
-    net::IpAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     net::UdpSocket,
     sync::{watch, Mutex},
@@ -129,7 +123,9 @@ impl TrackTransport {
     /// UDP 模式下客户端接收 RTCP 的端口。
     pub fn client_rtcp_port(&self) -> Option<u16> {
         match self {
-            TrackTransport::Udp { client_rtcp_port, .. } => Some(*client_rtcp_port),
+            TrackTransport::Udp {
+                client_rtcp_port, ..
+            } => Some(*client_rtcp_port),
             TrackTransport::Tcp { .. } => None,
         }
     }
@@ -434,9 +430,7 @@ impl<'a> Session<'a> {
         {
             let psm_fps = video.fps;
             match video.parameter_sets {
-                parse::ParameterSet::H264 { sps, pps } => {
-                    self.set_h264_fmtp(sps, pps, psm_fps)
-                }
+                parse::ParameterSet::H264 { sps, pps } => self.set_h264_fmtp(sps, pps, psm_fps),
                 parse::ParameterSet::H265 { vps, sps, pps } => {
                     self.set_h265_fmtp(vps, sps, pps, psm_fps)
                 }
@@ -456,9 +450,7 @@ impl<'a> Session<'a> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no video file"))?;
         match parse::parse_parameter_sets(path.as_str()).await? {
             parse::ParameterSet::H264 { sps, pps } => self.set_h264_fmtp(sps, pps, None),
-            parse::ParameterSet::H265 { vps, sps, pps } => {
-                self.set_h265_fmtp(vps, sps, pps, None)
-            }
+            parse::ParameterSet::H265 { vps, sps, pps } => self.set_h265_fmtp(vps, sps, pps, None),
             parse::ParameterSet::Other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -551,7 +543,11 @@ impl<'a> Session<'a> {
                     info.level_idc,
                     self.video_frame_rate.fps()
                 );
-                (Some(info.profile_idc), Some(info.tier_flag), Some(info.level_idc))
+                (
+                    Some(info.profile_idc),
+                    Some(info.tier_flag),
+                    Some(info.level_idc),
+                )
             }
             None => {
                 if let Some(fps) = fallback {
@@ -711,9 +707,7 @@ impl<'a> Session<'a> {
 }
 
 /// 逐个锁住 sink 收集 RTCP 快照。
-pub async fn collect_rtcp_tracks(
-    sinks: Vec<(Track, SinkHandle)>,
-) -> Vec<RtcpTrack> {
+pub async fn collect_rtcp_tracks(sinks: Vec<(Track, SinkHandle)>) -> Vec<RtcpTrack> {
     let mut tracks = Vec::new();
     for (track, sink) in sinks {
         let sink = sink.lock().await;

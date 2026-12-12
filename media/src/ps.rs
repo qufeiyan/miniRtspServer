@@ -530,9 +530,8 @@ fn find_ps_boundary_from(data: &[u8], from: usize) -> Option<usize> {
     if from + 4 > data.len() {
         return None;
     }
-    (from..=data.len() - 4).find(|&i| {
-        data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && data[i + 3] >= 0xB9
-    })
+    (from..=data.len() - 4)
+        .find(|&i| data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && data[i + 3] >= 0xB9)
 }
 
 fn parse_program_stream_map(body: &[u8], out: &mut Vec<(u8, u8)>) -> Option<FrameRate> {
@@ -604,12 +603,8 @@ fn parse_timing_fps(info: &[u8]) -> Option<FrameRate> {
         if tag == 0x2A && len >= 6 {
             // payload 的 +2..+6，即描述符 tag 起算的 +4..+8：num_units_in_tick。
             // 标准只定义到 payload 的 +7，后面的字节是厂商扩展，直接忽略。
-            let num_units_in_tick = u32::from_be_bytes([
-                info[pos + 4],
-                info[pos + 5],
-                info[pos + 6],
-                info[pos + 7],
-            ]);
+            let num_units_in_tick =
+                u32::from_be_bytes([info[pos + 4], info[pos + 5], info[pos + 6], info[pos + 7]]);
             // 与 90000 / (2 * num_units_in_tick) 等价，FrameRate 会自动约分。
             if let Some(fps) = FrameRate::new(45000, num_units_in_tick) {
                 return Some(fps);
@@ -1056,11 +1051,8 @@ mod tests {
 
     fn temp_file(bytes: &[u8]) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "mini_rtsp_ps_{}_{}.ps",
-            std::process::id(),
-            n
-        ));
+        let path =
+            std::env::temp_dir().join(format!("mini_rtsp_ps_{}_{}.ps", std::process::id(), n));
         std::fs::write(&path, bytes).unwrap();
         path
     }
@@ -1183,7 +1175,10 @@ mod tests {
         let video = probe.video.unwrap();
         assert_eq!(video.codec, Codec::H264);
         match video.parameter_sets {
-            ParameterSet::H264 { sps: got_sps, pps: got_pps } => {
+            ParameterSet::H264 {
+                sps: got_sps,
+                pps: got_pps,
+            } => {
                 assert_eq!(got_sps, sps);
                 assert_eq!(got_pps, pps);
             }
@@ -1238,7 +1233,11 @@ mod tests {
     async fn audio_source_emits_20ms_g711_frames() {
         let audio = vec![0xD5; 320];
         let bytes = build_ps(
-            &[&[0x67, 0x42, 0x00, 0x1E], &[0x68, 0xCE, 0x3C, 0x80], &[0x65, 0x88]],
+            &[
+                &[0x67, 0x42, 0x00, 0x1E],
+                &[0x68, 0xCE, 0x3C, 0x80],
+                &[0x65, 0x88],
+            ],
             Some((0x90, &audio)),
         );
         let path = temp_file(&bytes);
@@ -1292,7 +1291,11 @@ mod tests {
         let mut audio = header.to_vec();
         audio.extend_from_slice(&raw);
         let bytes = build_ps(
-            &[&[0x67, 0x42, 0x00, 0x1E], &[0x68, 0xCE, 0x3C, 0x80], &[0x65, 0x88]],
+            &[
+                &[0x67, 0x42, 0x00, 0x1E],
+                &[0x68, 0xCE, 0x3C, 0x80],
+                &[0x65, 0x88],
+            ],
             Some((0x0F, &audio)),
         );
         let path = temp_file(&bytes);
@@ -1319,7 +1322,11 @@ mod tests {
         let mut bytes = b"IMKH\x00\x00\x00\x00private-prefix-padding".to_vec();
         bytes.resize(40, 0);
         bytes.extend_from_slice(&build_ps(
-            &[&[0x67, 0x42, 0x00, 0x1E], &[0x68, 0xCE, 0x3C, 0x80], &[0x65, 0x88]],
+            &[
+                &[0x67, 0x42, 0x00, 0x1E],
+                &[0x68, 0xCE, 0x3C, 0x80],
+                &[0x65, 0x88],
+            ],
             Some((0x90, &[0xD5; 160])),
         ));
         let path = temp_file(&bytes);
@@ -1337,7 +1344,11 @@ mod tests {
         // 旧逻辑只看第一个 start code，会把这种文件误判为非 PS。
         let mut bytes = b"PRIV\x00\x00\x01\x00tail".to_vec();
         bytes.extend_from_slice(&build_ps(
-            &[&[0x67, 0x42, 0x00, 0x1E], &[0x68, 0xCE, 0x3C, 0x80], &[0x65, 0x88]],
+            &[
+                &[0x67, 0x42, 0x00, 0x1E],
+                &[0x68, 0xCE, 0x3C, 0x80],
+                &[0x65, 0x88],
+            ],
             Some((0x90, &[0xD5; 160])),
         ));
         let path = temp_file(&bytes);

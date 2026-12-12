@@ -49,7 +49,7 @@ fn parse_basic_auth(auth_header: &str) -> Option<(String, String)> {
 /// 使用示例
 /// let auth_header = "Digest username=\"admin\", nonce=\"abc123\", uri=\"rtsp://example.com/stream\", response=\"d41d8cd98f00b204e9800998ecf8427e\"";
 /// let auth_params = parse_digest_header(auth_header);
-fn parse_digest_header(auth_header: &str) -> Option<HashMap<String, String> >{
+fn parse_digest_header(auth_header: &str) -> Option<HashMap<String, String>> {
     let mut params = HashMap::new();
     let stripped = auth_header.trim_start_matches("Digest ");
     for pair in stripped.split(',') {
@@ -102,7 +102,6 @@ pub fn validate_digest_response(
     server_response == client_response
 }
 
-
 pub fn validate_digest_auth(
     username: &str,
     password: &str,
@@ -111,7 +110,10 @@ pub fn validate_digest_auth(
     uri: &str,
     response: &str,
 ) -> bool {
-    let ha1 = format!("{:x}", md5::compute(format!("{}:{}:{}", username, "realm", password)));
+    let ha1 = format!(
+        "{:x}",
+        md5::compute(format!("{}:{}:{}", username, "realm", password))
+    );
     let ha2 = format!("{:x}", md5::compute(format!("{}:{}", method, uri)));
     let expected_response = format!("{:x}", md5::compute(format!("{}:{}:{}", ha1, nonce, ha2)));
     response == expected_response
@@ -181,7 +183,7 @@ impl AuthHeaderGenerator for DigestAuthenticator {
         if self.stale {
             self.nonce = generate_nonce();
         }
-        
+
         let mut header = format!(
             r#"Digest realm="{}", nonce="{}", algorithm="{}"#,
             self.realm, self.nonce, self.algorithm
@@ -213,8 +215,14 @@ mod tests {
         assert_eq!(auth_params.get("username").unwrap(), "admin");
         assert_eq!(auth_params.get("realm").unwrap(), "rust rtsp-server");
         assert_eq!(auth_params.get("nonce").unwrap(), "c4119e8b076a09c3");
-        assert_eq!(auth_params.get("uri").unwrap(), "rtsp://192.168.3.27:5544/track1");
-        assert_eq!(auth_params.get("response").unwrap(), "73dbd1c2c166a45b27f04345770cc3f7");
+        assert_eq!(
+            auth_params.get("uri").unwrap(),
+            "rtsp://192.168.3.27:5544/track1"
+        );
+        assert_eq!(
+            auth_params.get("response").unwrap(),
+            "73dbd1c2c166a45b27f04345770cc3f7"
+        );
         assert_eq!(auth_params.get("algorithm").unwrap(), "MD5");
     }
 }

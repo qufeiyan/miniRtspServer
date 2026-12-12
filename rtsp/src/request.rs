@@ -24,7 +24,7 @@ impl From<&Method> for String {
             Method::Teardown => "TEARDOWN".to_string(),
             Method::Uninitialized => "Uninitialized".to_string(),
         }
-    }   
+    }
 }
 
 impl From<&str> for Method {
@@ -47,7 +47,7 @@ pub enum Version {
     V1_0,
     V2_0,
     Uninitialized,
-} 
+}
 
 impl From<&str> for Version {
     fn from(s: &str) -> Version {
@@ -64,12 +64,12 @@ pub enum Url {
 }
 
 #[derive(Debug)]
-pub struct RtspRequest{
+pub struct RtspRequest {
     pub method: Method,
     pub version: Version,
     pub url: Url,
     pub headers: HashMap<String, String>,
-    pub msg_body: String, 
+    pub msg_body: String,
 }
 
 impl From<String> for RtspRequest {
@@ -150,7 +150,10 @@ mod tests {
             String::from("OPTIONS rtsp://10.15.112.58:5544 RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: RealMedia Player Version 6.0.9.1235 (linux-2.0-libc6-i386-gcc2.95)\r\n\r\n");
         let mut expected_header: HashMap<String, String> = HashMap::new();
         expected_header.insert("CSeq".into(), "1".into());
-        expected_header.insert("User-Agent".into(), "RealMedia Player Version 6.0.9.1235 (linux-2.0-libc6-i386-gcc2.95)".into());
+        expected_header.insert(
+            "User-Agent".into(),
+            "RealMedia Player Version 6.0.9.1235 (linux-2.0-libc6-i386-gcc2.95)".into(),
+        );
 
         println!("{:?}", expected_header);
         let req: RtspRequest = s.into();

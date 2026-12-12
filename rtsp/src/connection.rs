@@ -79,9 +79,10 @@ impl WriterHandle {
 
     /// 投递一帧完整字节。连接已关闭时返回 `BrokenPipe`。
     pub async fn send(&self, buf: Vec<u8>) -> io::Result<()> {
-        self.tx.send(buf).await.map_err(|_| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "connection writer closed")
-        })
+        self.tx
+            .send(buf)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection writer closed"))
     }
 }
 

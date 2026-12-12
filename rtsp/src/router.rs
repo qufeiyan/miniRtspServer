@@ -14,15 +14,12 @@ use crate::{
 pub struct Router;
 
 fn header<'a>(req: &'a RtspRequest, name: &str) -> Option<&'a str> {
-    req.headers
-        .get(name)
-        .map(String::as_str)
-        .or_else(|| {
-            req.headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        })
+    req.headers.get(name).map(String::as_str).or_else(|| {
+        req.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    })
 }
 
 impl Router {
@@ -57,7 +54,10 @@ impl Router {
         }
     }
 
-    fn unauthorized(req: &RtspRequest, mut auth: impl AuthHeaderGenerator) -> RtspResponse<'static> {
+    fn unauthorized(
+        req: &RtspRequest,
+        mut auth: impl AuthHeaderGenerator,
+    ) -> RtspResponse<'static> {
         let mut headers: LinkedHashMap<&'static str, String> = LinkedHashMap::new();
         headers.insert("CSeq", header(req, "CSeq").unwrap_or("0").to_string());
         headers.insert("WWW-Authenticate", auth.generate());

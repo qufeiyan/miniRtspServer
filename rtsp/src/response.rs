@@ -1,5 +1,5 @@
-use std::io::Result;
 use linked_hash_map::LinkedHashMap;
+use std::io::Result;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug, PartialEq, Clone)]
@@ -8,11 +8,11 @@ pub struct RtspResponse<'a> {
     status_code: &'a str,
     status_text: &'a str,
     headers: Option<LinkedHashMap<&'a str, String>>,
-    body: Option<String>,   
+    body: Option<String>,
 }
 
 impl<'a> Default for RtspResponse<'a> {
-    fn default() -> Self{
+    fn default() -> Self {
         Self {
             version: "RTSP/1.0",
             status_code: "200",
@@ -46,16 +46,16 @@ impl<'a> From<RtspResponse<'a>> for String {
                     &res1.status_text(),
                     &res1.headers(),
                 )
-            },
+            }
         }
     }
 }
 
 impl<'a> RtspResponse<'a> {
     pub fn new(
-        status_code: &'a str, 
-        headers: Option<LinkedHashMap<&'a str, String>>, 
-        body: Option<String>
+        status_code: &'a str,
+        headers: Option<LinkedHashMap<&'a str, String>>,
+        body: Option<String>,
     ) -> RtspResponse<'a> {
         let mut response: RtspResponse<'a> = RtspResponse::default();
         if status_code != "200" {
@@ -63,9 +63,7 @@ impl<'a> RtspResponse<'a> {
         }
         response.headers = match &headers {
             Some(_h) => headers,
-            None => {
-                None
-            }
+            None => None,
         };
 
         response.status_text = match response.status_code {
@@ -129,9 +127,7 @@ mod tests {
             version: "RTSP/1.0",
             status_code: "200",
             status_text: "OK",
-            headers: {
-                None
-            },
+            headers: { None },
             body: Some("xxxx".into()),
         };
         assert_eq!(response_actual, response_expected);
@@ -139,9 +135,9 @@ mod tests {
 
     #[test]
     fn test_response_struct_creation_404() {
-    let mut headers = LinkedHashMap::new();
-    headers.insert("Content-Type", "application/sdp".to_owned());
-    let response_actual = RtspResponse::new("404", Some(headers), Some("xxxx".into()));
+        let mut headers = LinkedHashMap::new();
+        headers.insert("Content-Type", "application/sdp".to_owned());
+        let response_actual = RtspResponse::new("404", Some(headers), Some("xxxx".into()));
         let response_expected = RtspResponse {
             version: "RTSP/1.0",
             status_code: "404",

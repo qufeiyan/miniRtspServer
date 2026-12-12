@@ -346,13 +346,13 @@ mod tests {
     #[tokio::test]
     async fn h264_groups_parameter_sets_and_multi_slice() {
         let stream = vec![
-            h264(7, false),  // SPS
-            h264(8, false),  // PPS
-            h264(6, false),  // SEI
-            h264(5, true),   // IDR 第一片
-            h264(5, false),  // IDR 第二片
-            h264(1, true),   // P 第一片
-            h264(1, false),  // P 第二片
+            h264(7, false), // SPS
+            h264(8, false), // PPS
+            h264(6, false), // SEI
+            h264(5, true),  // IDR 第一片
+            h264(5, false), // IDR 第二片
+            h264(1, true),  // P 第一片
+            h264(1, false), // P 第二片
         ];
 
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H264);
@@ -532,12 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn skip_to_first_idr_stops_at_limit() {
-        let stream = vec![
-            h264(1, true),
-            h264(1, true),
-            h264(1, true),
-            h264(5, true),
-        ];
+        let stream = vec![h264(1, true), h264(1, true), h264(1, true), h264(5, true)];
         let mut iter = AuIterator::new(stream.into_iter(), Codec::H264);
 
         let (first, skipped) = iter.skip_to_first_idr(2).await.unwrap();

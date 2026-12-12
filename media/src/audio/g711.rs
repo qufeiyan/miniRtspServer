@@ -30,10 +30,7 @@ pub fn encode_alaw(sample: i16) -> u8 {
         0x55
     };
 
-    let seg = search(
-        pcm,
-        &[0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF],
-    );
+    let seg = search(pcm, &[0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF]);
     if seg >= 8 {
         return 0x7F ^ mask;
     }
@@ -142,11 +139,7 @@ pub struct G711Source {
 
 impl G711Source {
     /// 打开已编码的 G.711 文件（`.alaw`/`.ulaw`/`.pcma`/`.pcmu`）。
-    pub async fn open_encoded(
-        path: &str,
-        infinite: bool,
-        codec: AudioCodec,
-    ) -> io::Result<Self> {
+    pub async fn open_encoded(path: &str, infinite: bool, codec: AudioCodec) -> io::Result<Self> {
         Ok(Self::new(
             track_info(codec),
             Backend::Encoded(File::open(path).await?),
@@ -386,11 +379,8 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "g711_stream_{}_{}.alaw",
-            std::process::id(),
-            n
-        ));
+        let path =
+            std::env::temp_dir().join(format!("g711_stream_{}_{}.alaw", std::process::id(), n));
         let bytes: Vec<u8> = (0..200).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
 
@@ -508,11 +498,7 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "g711_stream_{}_{}.{ext}",
-            std::process::id(),
-            n
-        ))
+        std::env::temp_dir().join(format!("g711_stream_{}_{}.{ext}", std::process::id(), n))
     }
 
     fn wav_pcm16(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
@@ -538,11 +524,19 @@ mod tests {
 
     #[test]
     fn roundtrip_is_close_for_typical_speech_levels() {
-        for sample in [-30000i16, -20000, -10000, -1000, 0, 1000, 10000, 20000, 30000] {
+        for sample in [
+            -30000i16, -20000, -10000, -1000, 0, 1000, 10000, 20000, 30000,
+        ] {
             let a = decode_alaw(encode_alaw(sample));
             let u = decode_ulaw(encode_ulaw(sample));
-            assert!((a as i32 - sample as i32).abs() < 1500, "alaw {sample} -> {a}");
-            assert!((u as i32 - sample as i32).abs() < 1500, "ulaw {sample} -> {u}");
+            assert!(
+                (a as i32 - sample as i32).abs() < 1500,
+                "alaw {sample} -> {a}"
+            );
+            assert!(
+                (u as i32 - sample as i32).abs() < 1500,
+                "ulaw {sample} -> {u}"
+            );
         }
     }
 }

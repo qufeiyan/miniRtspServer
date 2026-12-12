@@ -28,8 +28,7 @@ pub fn parse_transport(value: &str) -> Option<ParsedTransport> {
     }
 
     if lower.contains("rtp/avp/tcp") || lower.contains("interleaved=") {
-        let (rtp_channel, rtcp_channel) =
-            parse_pair_u8(&lower, "interleaved=").unwrap_or((0, 1));
+        let (rtp_channel, rtcp_channel) = parse_pair_u8(&lower, "interleaved=").unwrap_or((0, 1));
         return Some(ParsedTransport::Tcp {
             rtp_channel,
             rtcp_channel,
@@ -136,8 +135,7 @@ mod tests {
 
     #[test]
     fn parses_tcp_interleaved() {
-        let parsed =
-            parse_transport("RTP/AVP/TCP;unicast;interleaved=2-3").unwrap();
+        let parsed = parse_transport("RTP/AVP/TCP;unicast;interleaved=2-3").unwrap();
         assert_eq!(
             parsed,
             ParsedTransport::Tcp {

@@ -180,14 +180,16 @@ impl<'a> BitReader<'a> {
     fn read_se(&mut self) -> Option<i32> {
         let value = self.read_ue()?;
         let magnitude = ((value as i64 + 1) / 2) as i32;
-        Some(if value & 1 == 1 { magnitude } else { -magnitude })
+        Some(if value & 1 == 1 {
+            magnitude
+        } else {
+            -magnitude
+        })
     }
 }
 
 fn parse_h264_fps(rbsp: &[u8]) -> Option<FrameRate> {
-    const HIGH_PROFILES: &[u8] = &[
-        100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
-    ];
+    const HIGH_PROFILES: &[u8] = &[100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
 
     let mut r = BitReader::new(rbsp);
     let profile_idc = r.read_bits(8)? as u8;
@@ -284,7 +286,11 @@ fn skip_h264_scaling_list(r: &mut BitReader, size: u32) -> Option<()> {
             let delta = r.read_se()?;
             next_scale = (last_scale + delta + 256) % 256;
         }
-        last_scale = if next_scale == 0 { last_scale } else { next_scale };
+        last_scale = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
     }
     Some(())
 }

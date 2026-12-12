@@ -2,7 +2,6 @@ pub mod au;
 pub mod bitstream;
 pub mod parse;
 pub mod sps;
- 
 
 #[cfg(test)]
 mod tests {
@@ -21,7 +20,7 @@ mod tests {
         assert_eq!(bs.read_u1(), 0);
         assert_eq!(bs.read_u1(), 0);
         assert_eq!(bs.read_u1(), 0);
-        
+
         assert_eq!(bs.read_byte(), 0x42);
         assert_eq!(bs.read_u1(), 0);
         assert_eq!(bs.read_u1(), 1);

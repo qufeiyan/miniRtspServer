@@ -1,7 +1,5 @@
 use media::rtp::rtcp::{self, SenderReport};
-use media::rtp::rtp_packet::{
-    InterleavedOutput, PacketBuffer, RtpOutput, RTP_MAX_PACKET_SIZE,
-};
+use media::rtp::rtp_packet::{InterleavedOutput, PacketBuffer, RtpOutput, RTP_MAX_PACKET_SIZE};
 use media::session::{collect_rtcp_tracks, PlayState, Session, Track, TrackTransport};
 use rtsp::{
     auth::AuthConfig,
@@ -422,11 +420,7 @@ async fn send_sender_reports(
     }
 }
 
-async fn send_bye(
-    session: &Arc<Mutex<Session<'static>>>,
-    writer: &WriterHandle,
-    peer_ip: IpAddr,
-) {
+async fn send_bye(session: &Arc<Mutex<Session<'static>>>, writer: &WriterHandle, peer_ip: IpAddr) {
     let sinks = lock(session).sink_handles();
     let tracks = collect_rtcp_tracks(sinks).await;
 
@@ -489,7 +483,10 @@ async fn send_rtp(
                 if packet.len() > RTP_MAX_PACKET_SIZE {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("RTP packet {} exceeds {RTP_MAX_PACKET_SIZE} bytes", packet.len()),
+                        format!(
+                            "RTP packet {} exceeds {RTP_MAX_PACKET_SIZE} bytes",
+                            packet.len()
+                        ),
                     ));
                 }
                 let mut buf = Vec::with_capacity(packet.len() + 4);

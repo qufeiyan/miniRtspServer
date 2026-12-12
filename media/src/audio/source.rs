@@ -47,7 +47,6 @@ impl AudioCodec {
             AudioCodec::Aac => 44100,
         }
     }
-
 }
 
 #[derive(Debug, Clone)]
@@ -67,8 +66,7 @@ impl AudioTrackInfo {
         // 用纳秒精度，避免微秒截断让发送节流偏快。例如 AAC 的
         // 1024/44100 = 23219.95us，用微秒会被截成 23219us，音频时钟
         // 长期快约 0.004%，与视频时间戳一起累积成音视频漂移。
-        let nanos =
-            (self.samples_per_frame as u64 * 1_000_000_000) / self.clock_rate.max(1) as u64;
+        let nanos = (self.samples_per_frame as u64 * 1_000_000_000) / self.clock_rate.max(1) as u64;
         Duration::from_nanos(nanos.max(1))
     }
 }
@@ -93,7 +91,9 @@ pub trait AudioSource: Send {
 pub async fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn AudioSource>> {
     // PS 容器里音频和视频复用同一个文件，先按文件头识别，避免依赖扩展名。
     if crate::ps::is_ps_file(path).await? {
-        return Ok(Box::new(crate::ps::PsAudioSource::open(path, infinite).await?));
+        return Ok(Box::new(
+            crate::ps::PsAudioSource::open(path, infinite).await?,
+        ));
     }
 
     let ext = Path::new(path)
@@ -108,16 +108,14 @@ pub async fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn
         "aac" | "adts" => Box::new(AacSource::open(path, infinite).await?),
         // WAV/裸 PCM 同样按块读取，边解码边转换成 G.711 帧。
         "wav" => Box::new(G711Source::open_wav(path, infinite).await?),
-        "pcm" | "raw" => Box::new(
-            G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?,
-        ),
+        "pcm" | "raw" => Box::new(G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?),
         // 已编码的 G.711 直接流式读取，不占整文件内存。
-        "alaw" | "g711a" | "pcma" => Box::new(
-            G711Source::open_encoded(path, infinite, AudioCodec::Pcma).await?,
-        ),
-        "ulaw" | "g711u" | "pcmu" => Box::new(
-            G711Source::open_encoded(path, infinite, AudioCodec::Pcmu).await?,
-        ),
+        "alaw" | "g711a" | "pcma" => {
+            Box::new(G711Source::open_encoded(path, infinite, AudioCodec::Pcma).await?)
+        }
+        "ulaw" | "g711u" | "pcmu" => {
+            Box::new(G711Source::open_encoded(path, infinite, AudioCodec::Pcmu).await?)
+        }
         _ => {
             // 没有扩展名时按文件头猜：RIFF 开头当 WAV，否则按 16-bit PCM。
             let mut head = [0u8; 12];
@@ -126,9 +124,7 @@ pub async fn open_audio_source(path: &str, infinite: bool) -> io::Result<Box<dyn
             if read >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
                 Box::new(G711Source::open_wav(path, infinite).await?)
             } else {
-                Box::new(
-                    G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?,
-                )
+                Box::new(G711Source::open_pcm(path, infinite, AudioCodec::Pcma).await?)
             }
         }
     };

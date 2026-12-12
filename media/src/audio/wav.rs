@@ -151,7 +151,8 @@ impl WavStream {
             pos = start.saturating_add(len).saturating_add(len & 1);
         }
 
-        let format = fmt.ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing fmt chunk"))?;
+        let format =
+            fmt.ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing fmt chunk"))?;
         if format.sample_rate == 0 {
             return Err(io::Error::new(ErrorKind::InvalidData, "zero sample rate"));
         }
@@ -416,11 +417,7 @@ mod tests {
 
     fn temp_path(ext: &str) -> std::path::PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "wav_stream_{}_{}.{ext}",
-            std::process::id(),
-            n
-        ))
+        std::env::temp_dir().join(format!("wav_stream_{}_{}.{ext}", std::process::id(), n))
     }
 
     fn wav_bytes(
@@ -543,7 +540,14 @@ mod tests {
     async fn skips_odd_sized_chunks_and_rewinds() {
         let samples = [1i16, -2, 3, -4, 5, -6, 7, -8];
         let path = write(
-            &wav_bytes(1, 1, 8000, 16, &pcm16_bytes(&samples), &[(b"LIST", b"abcde")]),
+            &wav_bytes(
+                1,
+                1,
+                8000,
+                16,
+                &pcm16_bytes(&samples),
+                &[(b"LIST", b"abcde")],
+            ),
             "wav",
         )
         .await;
@@ -603,7 +607,9 @@ mod tests {
 
     #[test]
     fn streaming_resampler_matches_whole_file() {
-        let samples: Vec<i16> = (0..10_000).map(|i| ((i * 37) % 2001 - 1000) as i16).collect();
+        let samples: Vec<i16> = (0..10_000)
+            .map(|i| ((i * 37) % 2001 - 1000) as i16)
+            .collect();
         let expected = resample_reference(&samples, 44100, 8000);
 
         for chunk in [1usize, 7, 160, 1024, 4096] {

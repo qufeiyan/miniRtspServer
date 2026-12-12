@@ -107,11 +107,7 @@ pub(crate) fn au_header(size: usize) -> io::Result<Vec<u8>> {
 
 /// 用第一帧 ADTS 头生成 SDP/发送循环所需的音频信息。
 pub(crate) fn track_info_from_adts(first: &AdtsHeader) -> AudioTrackInfo {
-    let config = audio_specific_config(
-        first.object_type,
-        first.sample_rate_index,
-        first.channels,
-    );
+    let config = audio_specific_config(first.object_type, first.sample_rate_index, first.channels);
     let fmtp = Fmtp::Aac(AacFmtp {
         payload_type: AAC_PAYLOAD_TYPE as u16,
         stream_type: 5,
@@ -271,10 +267,7 @@ async fn read_exact_or_eof<R: AsyncRead + Unpin>(
                 if read == 0 {
                     return Ok(false);
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "partial read",
-                ));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "partial read"));
             }
             Ok(n) => read += n,
             Err(error) => return Err(error),
@@ -312,11 +305,8 @@ mod tests {
 
     fn temp_file(bytes: &[u8]) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "aac_source_{}_{}.aac",
-            std::process::id(),
-            n
-        ));
+        let path =
+            std::env::temp_dir().join(format!("aac_source_{}_{}.aac", std::process::id(), n));
         std::fs::write(&path, bytes).unwrap();
         path
     }

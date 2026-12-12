@@ -4,9 +4,13 @@
 //! 超过 MTU 时按 RFC 3640 拆成多个 RTP 包，时间戳不变，marker 打在
 //! 最后一个分片。
 
-use std::{future::Future, pin::Pin, time::{Duration, Instant}};
 use crate::audio::AudioSource;
 use crate::rtp::rtp_packet::{RtpOutput, RtpPacket, RtpSink, RtpStats, RTP_MAX_PAYLOAD_SIZE};
+use std::{
+    future::Future,
+    pin::Pin,
+    time::{Duration, Instant},
+};
 
 pub struct RtpSinkAudio {
     source: Box<dyn AudioSource>,
@@ -39,69 +43,69 @@ impl RtpSink for RtpSinkAudio {
         out: &'a mut dyn RtpOutput,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-        let frame = match self.source.next_frame().await {
-            Some(frame) => frame,
-            None => return false,
-        };
-        if frame.data.is_empty() {
-            return true;
-        }
-
-        let header_len = frame.au_header.as_ref().map_or(0, Vec::len);
-        let max_data = RTP_MAX_PAYLOAD_SIZE.saturating_sub(header_len);
-        if max_data == 0 {
-            return false;
-        }
-
-        let mut offset = 0;
-        let frame_timestamp = self.packet.timestamp;
-        let sent_at = Instant::now();
-        loop {
-            let end = (offset + max_data).min(frame.data.len());
-            let last = end == frame.data.len();
-
-            self.packet.payload.clear();
-            if let Some(header) = &frame.au_header {
-                self.packet.payload.extend_from_slice(header);
-            }
-            self.packet
-                .payload
-                .extend_from_slice(&frame.data[offset..end]);
-
-            // AAC: marker 在 AU 最后一个分片；G.711: 只在新 talkspurt 首包。
-            self.packet.marker = if frame.au_header.is_some() {
-                last
-            } else {
-                self.first_packet
+            let frame = match self.source.next_frame().await {
+                Some(frame) => frame,
+                None => return false,
             };
+            if frame.data.is_empty() {
+                return true;
+            }
 
-            if self.packet.write_to(out).is_err() {
+            let header_len = frame.au_header.as_ref().map_or(0, Vec::len);
+            let max_data = RTP_MAX_PAYLOAD_SIZE.saturating_sub(header_len);
+            if max_data == 0 {
                 return false;
             }
-            self.packets = self.packets.wrapping_add(1);
-            self.octets = self.octets.wrapping_add(self.packet.payload.len() as u32);
-            self.packet.sequence_number = self.packet.sequence_number.wrapping_add(1);
 
-            offset = end;
-            if last {
-                break;
+            let mut offset = 0;
+            let frame_timestamp = self.packet.timestamp;
+            let sent_at = Instant::now();
+            loop {
+                let end = (offset + max_data).min(frame.data.len());
+                let last = end == frame.data.len();
+
+                self.packet.payload.clear();
+                if let Some(header) = &frame.au_header {
+                    self.packet.payload.extend_from_slice(header);
+                }
+                self.packet
+                    .payload
+                    .extend_from_slice(&frame.data[offset..end]);
+
+                // AAC: marker 在 AU 最后一个分片；G.711: 只在新 talkspurt 首包。
+                self.packet.marker = if frame.au_header.is_some() {
+                    last
+                } else {
+                    self.first_packet
+                };
+
+                if self.packet.write_to(out).is_err() {
+                    return false;
+                }
+                self.packets = self.packets.wrapping_add(1);
+                self.octets = self.octets.wrapping_add(self.packet.payload.len() as u32);
+                self.packet.sequence_number = self.packet.sequence_number.wrapping_add(1);
+
+                offset = end;
+                if last {
+                    break;
+                }
             }
-        }
 
-        self.last_rtp = frame_timestamp;
-        self.last_sent = Some(sent_at);
-        self.packet.timestamp = self.packet.timestamp.wrapping_add(frame.samples);
-        self.first_packet = false;
+            self.last_rtp = frame_timestamp;
+            self.last_sent = Some(sent_at);
+            self.packet.timestamp = self.packet.timestamp.wrapping_add(frame.samples);
+            self.first_packet = false;
 
-        // 每 500 包打一次进度，确认循环后仍在持续发送。
-        if self.packets.is_multiple_of(500) {
-            log::info!(
-                "audio: sent {} packets, rtp timestamp {}",
-                self.packets,
-                self.packet.timestamp
-            );
-        }
-        true
+            // 每 500 包打一次进度，确认循环后仍在持续发送。
+            if self.packets.is_multiple_of(500) {
+                log::info!(
+                    "audio: sent {} packets, rtp timestamp {}",
+                    self.packets,
+                    self.packet.timestamp
+                );
+            }
+            true
         })
     }
 
@@ -144,9 +148,7 @@ mod tests {
             &self.info
         }
 
-        fn next_frame(
-            &mut self,
-        ) -> Pin<Box<dyn Future<Output = Option<AudioFrame>> + Send + '_>> {
+        fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<AudioFrame>> + Send + '_>> {
             Box::pin(async move {
                 if self.frames.is_empty() {
                     None
@@ -214,7 +216,7 @@ mod tests {
 
         let stats = sink.stats();
         assert_eq!(stats.timestamp, 320); // 下一个包
-        assert_eq!(stats.last_rtp, 160);  // 最近一次实际发包
+        assert_eq!(stats.last_rtp, 160); // 最近一次实际发包
         assert!(stats.last_sent.is_some());
     }
 

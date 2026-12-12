@@ -5,7 +5,10 @@ use crate::{
     response::RtspResponse,
 };
 use linked_hash_map::LinkedHashMap;
-use media::{sdp::SDP, session::{Session, Track, TrackTransport}};
+use media::{
+    sdp::SDP,
+    session::{Session, Track, TrackTransport},
+};
 
 use crate::transport::{build_udp_transport, parse_transport, ParsedTransport};
 
@@ -31,15 +34,12 @@ pub struct SetupHandler<'a> {
 }
 
 fn header_value<'a>(req: &'a RtspRequest, name: &str) -> Option<&'a str> {
-    req.headers
-        .get(name)
-        .map(String::as_str)
-        .or_else(|| {
-            req.headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        })
+    req.headers.get(name).map(String::as_str).or_else(|| {
+        req.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    })
 }
 
 /// 取 CSeq；缺失时用 "0"，避免旧代码的 `unwrap()` 在畸形请求上 panic。
@@ -327,14 +327,10 @@ fn rtp_info_for(req: &RtspRequest, session: &Session<'_>) -> String {
         }
     }
     if entries.is_empty() {
-        entries.push(format!(
-            "url={};seq=0;rtptime=0",
-            rtp_info_url(req, None)
-        ));
+        entries.push(format!("url={};seq=0;rtptime=0", rtp_info_url(req, None)));
     }
     entries.join(",")
 }
-
 
 impl<'a> Handler for TeardownHandler<'a> {
     fn handle(&mut self, req: &RtspRequest) -> RtspResponse<'_> {
@@ -348,7 +344,11 @@ impl<'a> Handler for TeardownHandler<'a> {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         headers.insert(
             "Session",
-            format!("{};timeout={}", session.session_id, session.timeout().as_secs()),
+            format!(
+                "{};timeout={}",
+                session.session_id,
+                session.timeout().as_secs()
+            ),
         );
 
         session.teardown();
@@ -367,7 +367,11 @@ impl<'a> Handler for PauseHandler<'a> {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         headers.insert(
             "Session",
-            format!("{};timeout={}", session.session_id, session.timeout().as_secs()),
+            format!(
+                "{};timeout={}",
+                session.session_id,
+                session.timeout().as_secs()
+            ),
         );
         // 停发但保留 transport 和 sink，客户端可以再发 PLAY 继续。
         session.pause();
@@ -459,9 +463,6 @@ mod tests {
     #[test]
     fn rtp_info_url_falls_back_to_track1() {
         let r = req("", Some("10.0.0.2:5544"));
-        assert_eq!(
-            rtp_info_url(&r, None),
-            "rtsp://10.0.0.2:5544/track1"
-        );
+        assert_eq!(rtp_info_url(&r, None), "rtsp://10.0.0.2:5544/track1");
     }
 }
