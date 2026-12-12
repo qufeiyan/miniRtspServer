@@ -19,7 +19,7 @@ Flow: `main.rs` parses args, binds `<bind-ip>:<port>` → per-connection `rtsp::
 
 ## Test state
 
-- `cargo test --workspace`: `media` 78 pass, `rtsp` 23 pass, root 0 tests (entrypoint covered by end-to-end runs).
+- `cargo test --workspace`: `media` 79 pass, `rtsp` 23 pass, root 0 tests (entrypoint covered by end-to-end runs).
 - Verify end-to-end with `ffprobe`/`ffplay` over both `-rtsp_transport tcp` and `udp`.
 
 ## Runtime options (`src/main.rs`)
@@ -48,9 +48,9 @@ miniRtspServer [video_file] [audio_file]
 ## CI / branches
 
 - `.github/workflows/rust.yml`: `cargo build/test --workspace`, triggers **only on `master`**. Development happens on `dev`, which gets no CI until a PR targets `master`.
-- `.github/workflows/release.yml`: on `v*` tags → builds Linux musl (`x86_64`/`aarch64`/`armv7`), macOS (`x86_64`/`aarch64`) and Windows `x86_64` binaries, uploads `.tar.gz`/`.zip` assets; `workflow_dispatch` only builds artifacts, does not create a Release.
+- `.github/workflows/release.yml`: on `v*` tags → builds Linux musl (`x86_64`/`aarch64`/`armv7`), macOS (`x86_64`/`aarch64`) and Windows `x86_64` binaries, uploads `miniRtspServer-<target>.tar.gz` (`.zip` on Windows) assets; `workflow_dispatch` only builds artifacts, does not create a Release. Linux targets are compiled with cross v0.2.5; the other targets build natively.
 
 ## Conventions
 
 - Commit messages use conventional prefixes (`feat:`/`fix:`/`ci:`/`doc:`/`style:`/`chore:`) with Chinese descriptions; code comments are Chinese.
-- The README is partly aspirational: the "集成到其他项目" example (`miniRtspServer::start_server()`) does not exist — the crate is binary-only with no lib target.
+- The crate is binary-only (no lib target): there is no `miniRtspServer::start_server()` API. README and `docs/ARCHITECTURE.md` both document this; integrate by launching it as a separate process.

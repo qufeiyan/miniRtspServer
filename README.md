@@ -25,6 +25,25 @@ H.264/H.265 视频和音频文件（含 MPEG-PS 封装），通过 RTP/RTCP 推�
 
 ## 安装
 
+### 预编译二进制
+
+从 [Releases](https://github.com/qufeiyan/miniRtspServer/releases) 下载对应平台的压缩包。
+发布工作流会构建下表中的全部目标，具体资产以对应 Release 页面为准：
+
+| 平台 | 目标三元组 | 格式 |
+| --- | --- | --- |
+| Linux x86_64 | `x86_64-unknown-linux-musl` | `.tar.gz` |
+| Linux aarch64 | `aarch64-unknown-linux-musl` | `.tar.gz` |
+| Linux armv7 | `armv7-unknown-linux-musleabihf` | `.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `.tar.gz` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `.tar.gz` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | `.zip` |
+
+压缩包内是单个 `miniRtspServer` 可执行文件（Windows 为 `.exe`）。Linux 产物使用
+musl 静态链接，可直接拷贝到任意发行版运行，无需安装 Rust 或额外系统库。
+
+### 从源码构建
+
 确保已安装 Rust 开发环境，然后：
 
 ```bash
@@ -101,7 +120,7 @@ ffplay -rtsp_transport udp "rtsp://admin:123456@127.0.0.1:5544/live"
 cargo test --workspace
 ```
 
-当前基线：`media` 78 个测试、`rtsp` 23 个测试，根包 0 个（入口与 accept
+当前基线：`media` 79 个测试、`rtsp` 23 个测试，根包 0 个（入口与 accept
 循环靠端到端验证）。
 
 更详细的实现解析见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，Tokio
@@ -116,10 +135,13 @@ cargo test --workspace
 ```bash
 git checkout -b my-feature-branch
 ```
-3. **提交修改**：在完成修改后，提交到你的分支。
+3. **提交修改**：只添加本次改动的文件并提交，仓库根目录常残留本地测试流
+   （`*.h264`、`*.h265`、`*.ps` 等），不要用 `git add .`。提交信息沿用
+   `feat:`/`fix:`/`doc:`/`ci:` 等前缀，描述使用中文；提交前先运行
+   `cargo test --workspace`。
 ```bash
-git add .
-git commit -m "Add new feature: ..."
+git add src/ media/src/ rtsp/src/ README.md
+git commit -m "feat: 描述你的修改"
 ```
 4. **推送分支**：将你的分支推送到你的 GitHub 仓库。
 ```bash

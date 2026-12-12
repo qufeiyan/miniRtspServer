@@ -6,8 +6,9 @@
 2. 一个 H.264/H.265 帧、一个音频帧是怎么变成 RTP 包的；
 3. 音视频时间戳、TCP/UDP 传输、SDP 之间是什么关系。
 
-> 说明：README 里提到的 `miniRtspServer::start_server()` 集成方式在当前代码中并不存在。
-> 当前 crate 是二进制程序，不是 lib。本文描述的是“代码实际行为”，不是 README 的规划。
+> 说明：当前 crate 是二进制程序，不是 lib，因此不存在
+> `miniRtspServer::start_server()` 这类库 API；README 的“集成到其他项目”也按这一
+> 前提说明。本文描述的是“代码实际行为”，不是规划。
 
 ## 目录
 
@@ -148,7 +149,7 @@ a=control:track2
 
 ```bash
 cargo build --workspace
-cargo test --workspace        # media 78 + rtsp 23 + 根包 0
+cargo test --workspace        # media 79 + rtsp 23 + 根包 0
 cargo clippy --workspace --all-targets
 ```
 
@@ -163,7 +164,7 @@ cargo test -p rtsp
 
 | 包 | 结果 |
 |---|---|
-| `media` | 78 passed（含 NALU/PS/ADTS/WAV 流式/SDP/RTP/RTCP 单测） |
+| `media` | 79 passed（含 NALU/PS/ADTS/WAV 流式/SDP/RTP/RTCP 单测） |
 | `rtsp` | 23 passed（请求/响应、Transport、RTP-Info、auth、入站 interleaved 帧） |
 | 根包 | 0 tests（入口与 accept 循环，靠端到端验证） |
 
