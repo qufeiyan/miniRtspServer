@@ -52,5 +52,5 @@ miniRtspServer [video_file] [audio_file]
 
 ## Conventions
 
-- Commit messages use conventional prefixes (`feat:`/`fix:`/`ci:`/`doc:`/`style:`/`chore:`) with Chinese descriptions; code comments are Chinese.
+- Commit messages use conventional prefixes (`feat:`/`fix:`/`ci:`/`doc:`/`style:`/`chore:`) with Chinese or English descriptions; code comments are Chinese.
 - The crate is binary-only (no lib target): there is no `miniRtspServer::start_server()` API. README and `docs/ARCHITECTURE.md` both document this; integrate by launching it as a separate process.

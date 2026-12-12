@@ -137,7 +137,7 @@ git checkout -b my-feature-branch
 ```
 3. **提交修改**：只添加本次改动的文件并提交，仓库根目录常残留本地测试流
    （`*.h264`、`*.h265`、`*.ps` 等），不要用 `git add .`。提交信息沿用
-   `feat:`/`fix:`/`doc:`/`ci:` 等前缀，描述使用中文；提交前先运行
+   `feat:`/`fix:`/`doc:`/`ci:` 等前缀，描述中英文均可；提交前先运行
    `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`。
 ```bash
 git add src/ media/src/ rtsp/src/ README.md
