@@ -54,7 +54,7 @@ impl BitStream {
     /// se = (-1)^(k + 1)*Ceil(K / 2)
     pub fn read_se(&mut self) -> i32 {
         let ue: u32 = self.read_ue();
-        println!("ue: {}", ue);
+        log::debug!("ue: {}", ue);
         let negative = if ue & 0x1 == 1 { 1 } else { -1 };
 
         ((ue as i64 + 1) >> 1) as i32 * negative

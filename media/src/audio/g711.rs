@@ -340,7 +340,7 @@ impl AudioSource for G711Source {
                         }
                         if self.infinite && self.produced {
                             if let Err(error) = self.rewind().await {
-                                log::warn!("audio rewind failed: {error}");
+                                log::debug!("audio rewind failed: {error}");
                                 return None;
                             }
                             continue;
@@ -348,7 +348,7 @@ impl AudioSource for G711Source {
                         return None;
                     }
                     Err(error) => {
-                        log::warn!("read audio frame failed: {error}");
+                        log::debug!("read audio frame failed: {error}");
                         return None;
                     }
                 }

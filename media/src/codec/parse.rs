@@ -121,7 +121,7 @@ pub struct NaluIterator {
 impl NaluIterator {
     pub async fn open(path: &str, infinite: bool) -> io::Result<Self> {
         let file = File::open(path).await?;
-        log::info!("NaluIterator opened {}", path);
+        log::debug!("NaluIterator opened {}", path);
         Ok(NaluIterator {
             file,
             scanner: NaluScanner::default(),

@@ -169,7 +169,7 @@ pub async fn probe(path: &str) -> io::Result<Probe> {
         video.fps = reader.video_fps;
     }
     if video.is_none() {
-        log::warn!("PS file {} has no H.264/H.265 parameter sets", path);
+        log::debug!("PS file {} has no H.264/H.265 parameter sets", path);
     }
 
     Ok(Probe { video, audio })
@@ -217,7 +217,7 @@ struct PsReader {
 impl PsReader {
     async fn open(path: &str) -> io::Result<Self> {
         let file = File::open(path).await?;
-        log::info!("PsReader opened {}", path);
+        log::debug!("PsReader opened {}", path);
         Ok(Self {
             file,
             buf: BytesMut::with_capacity(READ_CHUNK),
@@ -744,7 +744,7 @@ impl PsAudioSource {
             }
         };
 
-        log::info!(
+        log::debug!(
             "PS audio: stream_id=0x{:02X}, stream_type={:?}, codec={:?}",
             scan.probe.stream_id,
             scan.probe.stream_type,
@@ -833,7 +833,7 @@ impl PsAudioSource {
             let au_header = match aac::au_header(data.len()) {
                 Ok(header) => header,
                 Err(error) => {
-                    log::warn!("skip AAC frame: {error}");
+                    log::debug!("skip AAC frame: {error}");
                     return Ok(None);
                 }
             };
@@ -858,7 +858,7 @@ impl PsAudioSource {
                     Ok(Some(frame)) => return Some(frame),
                     Ok(None) => {}
                     Err(error) => {
-                        log::warn!("read PS AAC frame failed: {error}");
+                        log::debug!("read PS AAC frame failed: {error}");
                         return None;
                     }
                 },
@@ -870,12 +870,12 @@ impl PsAudioSource {
                     Ok(true) => continue,
                     Ok(false) => return None,
                     Err(error) => {
-                        log::warn!("rewind PS audio failed: {error}");
+                        log::debug!("rewind PS audio failed: {error}");
                         return None;
                     }
                 },
                 Err(error) => {
-                    log::warn!("read PS audio failed: {error}");
+                    log::debug!("read PS audio failed: {error}");
                     return None;
                 }
             }

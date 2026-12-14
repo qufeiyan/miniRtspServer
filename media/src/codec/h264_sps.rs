@@ -41,10 +41,10 @@ impl From<&mut BitStream> for Sps {
         let mut sps = Sps::default();
 
         sps.profile_idc = bs.read_u(8) as u8;
-        println!("profile_idc: {}", sps.profile_idc);
+        log::debug!("profile_idc: {}", sps.profile_idc);
         sps.flag = bs.read_u(8) as u8;
         sps.level_idc = bs.read_u(8) as u8;
-        println!("level_idc: {}", sps.level_idc);
+        log::debug!("level_idc: {}", sps.level_idc);
         sps.seq_parameter_set_id = bs.read_ue();
 
         match sps.profile_idc {

@@ -99,7 +99,7 @@ impl RtpSink for RtpSinkAudio {
 
             // 每 500 包打一次进度，确认循环后仍在持续发送。
             if self.packets.is_multiple_of(500) {
-                log::info!(
+                log::debug!(
                     "audio: sent {} packets, rtp timestamp {}",
                     self.packets,
                     self.packet.timestamp

@@ -281,7 +281,7 @@ impl<'a> Session<'a> {
         if let Some(path) = session.video_file.clone() {
             session.ps_probe = ps::probe_if_ps(path.as_str()).await?;
             if let Some(probe) = &session.ps_probe {
-                log::info!(
+                log::debug!(
                     "PS container detected: video={:?}, audio={:?}",
                     probe.video.as_ref().map(|video| video.codec),
                     probe.audio.as_ref().map(|audio| audio.codec)
@@ -368,7 +368,7 @@ impl<'a> Session<'a> {
             match open_audio_source(audio_file.as_ref(), true).await {
                 Ok(source) => {
                     let info = source.info().clone();
-                    log::info!(
+                    log::debug!(
                         "audio track: {:?}, {} Hz, {} ch, payload={}",
                         info.codec,
                         info.clock_rate,
@@ -468,17 +468,17 @@ impl<'a> Session<'a> {
                     self.video_frame_rate = fps;
                 } else if let Some(fps) = fallback {
                     self.video_frame_rate = fps;
-                    log::info!(
+                    log::debug!(
                         "PSM AVC timing-HRD (0x2A) gives {:.3} fps (H.264 SPS has no VUI)",
                         fps.fps()
                     );
                 } else {
-                    log::warn!(
+                    log::debug!(
                         "H.264 SPS has no VUI timing info, use {:.3} fps",
                         self.video_frame_rate.fps()
                     );
                 }
-                log::info!(
+                log::debug!(
                     "H.264 SPS: profile={}, level={}, fps={:.3}",
                     info.profile_idc,
                     info.level_idc,
@@ -488,12 +488,12 @@ impl<'a> Session<'a> {
             None => {
                 if let Some(fps) = fallback {
                     self.video_frame_rate = fps;
-                    log::info!(
+                    log::debug!(
                         "PSM AVC timing-HRD (0x2A) gives {:.3} fps (parse H.264 SPS failed)",
                         fps.fps()
                     );
                 }
-                log::warn!("parse H.264 SPS failed");
+                log::debug!("parse H.264 SPS failed");
             }
         }
 
@@ -526,17 +526,17 @@ impl<'a> Session<'a> {
                     self.video_frame_rate = fps;
                 } else if let Some(fps) = fallback {
                     self.video_frame_rate = fps;
-                    log::info!(
+                    log::debug!(
                         "PSM AVC timing-HRD (0x2A) gives {:.3} fps (H.265 SPS has no VUI)",
                         fps.fps()
                     );
                 } else {
-                    log::warn!(
+                    log::debug!(
                         "H.265 SPS has no VUI timing info, use {:.3} fps",
                         self.video_frame_rate.fps()
                     );
                 }
-                log::info!(
+                log::debug!(
                     "H.265 SPS: profile={}, tier={}, level={}, fps={:.3}",
                     info.profile_idc,
                     info.tier_flag as u8,
@@ -552,12 +552,12 @@ impl<'a> Session<'a> {
             None => {
                 if let Some(fps) = fallback {
                     self.video_frame_rate = fps;
-                    log::info!(
+                    log::debug!(
                         "PSM AVC timing-HRD (0x2A) gives {:.3} fps (parse H.265 SPS failed)",
                         fps.fps()
                     );
                 }
-                log::warn!("parse H.265 SPS failed");
+                log::debug!("parse H.265 SPS failed");
                 (None, None, None)
             }
         };

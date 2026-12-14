@@ -164,7 +164,7 @@ impl AacSource {
             Ok(Some(frame)) => Ok(Some(frame)),
             // 干净 EOF：循环时回卷到文件头重读。
             Ok(None) if self.infinite => {
-                log::info!(
+                log::debug!(
                     "audio: EOF after {} frames, seek back to start",
                     self.frames_read
                 );
@@ -175,7 +175,7 @@ impl AacSource {
             // 文件尾有半帧/垃圾字节导致读取或解析失败：回卷后重读一次，
             // 跳过尾部脏数据继续循环；重读仍失败（如空文件）则优雅停止。
             Err(_) if self.infinite => {
-                log::warn!(
+                log::debug!(
                     "audio: trailing garbage after {} frames, seek back to start",
                     self.frames_read
                 );
@@ -235,7 +235,7 @@ impl AudioSource for AacSource {
                     let header = match au_header(data.len()) {
                         Ok(header) => header,
                         Err(error) => {
-                            log::warn!("skip AAC frame: {error}");
+                            log::debug!("skip AAC frame: {error}");
                             return None;
                         }
                     };
@@ -247,7 +247,7 @@ impl AudioSource for AacSource {
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    log::warn!("read AAC frame failed: {error}");
+                    log::debug!("read AAC frame failed: {error}");
                     None
                 }
             }

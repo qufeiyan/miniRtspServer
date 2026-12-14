@@ -57,16 +57,24 @@ cargo build --release --workspace
 ```text
 miniRtspServer [video_file] [audio_file] [options]
 
-  --port <port>         监听端口（默认 5544）
-  --bind <ip>           监听地址（默认用默认路由探测）
-  --user <name>         认证用户名（默认 admin）
-  --password <secret>   认证密码（默认 123456）
-  --realm <realm>       Digest realm（默认 "rust rtsp-server"）
-  --video <path>        视频文件
-  --audio <path>        音频文件
-  --timeout <secs>      会话空闲超时（默认 60）
-  --help                显示帮助
+位置参数: video_file 同 --video，audio_file 同 --audio
+
+  -p, --port <port>        监听端口（默认 5544）
+  -b, --bind <ip>          监听地址（默认用默认路由探测）
+  -u, --user <name>        认证用户名（默认 admin）
+  -P, --password <secret>  认证密码（默认 123456）
+  -r, --realm <realm>      Digest realm（默认 "rust rtsp-server"）
+  -i, --video <path>       视频文件: H.264/H.265 裸流或 MPEG-PS
+  -a, --audio <path>       音频文件: AAC(ADTS)/WAV/PCM/G.711；PS 内嵌音频可省略
+  -t, --timeout <secs>     会话空闲超时（默认 60）
+  -v, --verbose            输出全量日志（默认仅 RTSP 协议请求与 error）
+  -V, --version            显示版本
+  -h, --help               显示帮助
 ```
+
+打印控制：仅按日志级别控制。默认 `info` 级别只输出 RTSP 协议请求行与 `error` 日志，
+其余 `info`/`warn` 打印统一降到 `debug` 默认静默；`--verbose` 时输出全量 `debug` 日志。
+`RUST_LOG` 可覆盖默认过滤。
 
 示例：
 

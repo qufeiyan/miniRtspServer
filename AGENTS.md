@@ -26,16 +26,19 @@ Flow: `main.rs` parses args, binds `<bind-ip>:<port>` → per-connection `rtsp::
 
 ```text
 miniRtspServer [video_file] [audio_file]
-  --port <port>         监听端口（默认 5544）
-  --bind <ip>           监听地址（默认用默认路由探测）
-  --user <name>         认证用户名（默认 admin）
-  --password <secret>   认证密码（默认 123456）
-  --realm <realm>       Digest realm（默认 "rust rtsp-server"）
-  --video <path>        视频文件
-  --audio <path>        音频文件
-  --timeout <secs>      会话空闲超时（默认 60）
+  -p, --port <port>        监听端口（默认 5544）
+  -b, --bind <ip>          监听地址（默认用默认路由探测）
+  -u, --user <name>        认证用户名（默认 admin）
+  -P, --password <secret>  认证密码（默认 123456）
+  -r, --realm <realm>      Digest realm（默认 "rust rtsp-server"）
+  -i, --video <path>       视频文件: H.264/H.265 裸流或 MPEG-PS
+  -a, --audio <path>       音频文件: AAC(ADTS)/WAV/PCM/G.711；PS 内嵌音频可省略
+  -t, --timeout <secs>     会话空闲超时（默认 60）
+  -v, --verbose            输出全量日志（默认仅 RTSP 协议请求与 error）
+  -V, --version            显示版本
 ```
 
+- 打印控制：仅按日志级别控制。默认 `info` 级别：RTSP 协议请求行（方法 + URL）与所有 `error` 日志输出；其余 `info`/`warn` 打印统一降到 `debug`，默认静默。`--verbose` 输出全量 `debug` 日志。未传 `--verbose` 时 `RUST_LOG` 可覆盖默认过滤。
 - Without `--bind`, the local IP is discovered via UDP connect to `8.8.8.8:80`; the server exits with "get local ip failed" without outbound network. Use `--bind 0.0.0.0` offline.
 - Default video path is `$HOME/coder/rust/miniRtspServer/test.h265` (home-relative, not cwd). Sample streams (`test.h264`, `test.h265`, `testb.h265`) are in the repo root; other `*.h264`/`*.slice` files in the root are untracked scratch data.
 - Video/AAC/WAV/PCM/encoded G.711 files are streamed via `tokio::fs::File` in bounded blocks. Session creation scans video parameter sets and the audio header/first frame (to build SDP); the rest is read incrementally. WAV/PCM decode, downmix and resample incrementally. Playback loops by `seek` back to the start (`data` chunk for WAV).

@@ -128,10 +128,10 @@ impl RtpSinkH265 {
             }
         };
         if skipped > 0 {
-            log::info!("skipped {} AU(s) before the first IDR", skipped);
+            log::debug!("skipped {} AU(s) before the first IDR", skipped);
         }
         if first.is_none() && skipped >= MAX_START_SKIP_AUS {
-            log::warn!(
+            log::debug!(
                 "no IDR in the first {} AUs, start from current position",
                 MAX_START_SKIP_AUS
             );

@@ -4,7 +4,7 @@ use media::session::{collect_rtcp_tracks, PlayState, Session, Track, TrackTransp
 use rtsp::{
     auth::AuthConfig,
     connection::{try_read_interleaved, Connection, WriterHandle},
-    request::{RtspRequest, Url},
+    request::RtspRequest,
     router::Router,
 };
 
@@ -74,12 +74,12 @@ impl Server {
 
             let rtsp_request = match request {
                 None => {
-                    log::warn!("session idle for {:?}, closing connection", timeout);
+                    log::debug!("session idle for {:?}, closing connection", timeout);
                     return;
                 }
                 Some(Ok(Some(lines))) => lines,
                 Some(Ok(None)) => {
-                    log::info!("client closed connection");
+                    log::debug!("client closed connection");
                     return;
                 }
                 Some(Err(error)) => {
@@ -92,7 +92,7 @@ impl Server {
                 continue;
             }
             let req: RtspRequest = rtsp_request.join("\r\n").into();
-            log_request(&req, &rtsp_request);
+            log_request(&rtsp_request);
             Router::route(req, &connection).await;
         }
     }
@@ -111,7 +111,7 @@ impl Server {
             tokio::select! {
                 _ = &mut shutdown => {
                     let sessions = lock(&self.sessions);
-                    log::info!("shutdown signal received, closing {} session(s)", sessions.len());
+                    log::debug!("shutdown signal received, closing {} session(s)", sessions.len());
                     for tx in sessions.values() {
                         let _ = tx.send_replace(PlayState::closed());
                     }
@@ -125,7 +125,7 @@ impl Server {
                             continue;
                         }
                     };
-                    log::info!("accept a new connection from {}", addr);
+                    log::debug!("accept a new connection from {}", addr);
 
                     let (read_half, write_half) = stream.into_split();
                     let writer = WriterHandle::spawn(write_half);
@@ -248,7 +248,7 @@ impl Server {
                         }
                         // PAUSE: 不消费下一帧，恢复后从同一位置继续
                         if !state.playing {
-                            log::info!("{:?} paused, stop sending RTP", track);
+                            log::debug!("{:?} paused, stop sending RTP", track);
                             break;
                         }
                         continue;
@@ -258,12 +258,12 @@ impl Server {
                 let mut buf = PacketBuffer::new();
                 let has_frame = sink.lock().await.handle_next(&mut buf).await;
                 if !has_frame {
-                    log::warn!("{:?} source ended, stop sending RTP", track);
+                    log::debug!("{:?} source ended, stop sending RTP", track);
                     return;
                 }
                 if !buf.is_empty() {
                     if let Err(error) = send_rtp(&buf, &transport, &writer, peer_ip).await {
-                        log::info!("write {:?} RTP failed: {}, stop play", track, error);
+                        log::debug!("write {:?} RTP failed: {}, stop play", track, error);
                         return;
                     }
                 }
@@ -346,13 +346,14 @@ async fn read_request(connection: &mut Connection<'_>) -> io::Result<Option<Vec<
     Ok(Some(lines))
 }
 
-/// info 只打方法与 URL；完整头降到 debug 并脱敏 `Authorization`。
-fn log_request(req: &RtspRequest, raw: &[String]) {
-    let method = String::from(&req.method);
-    let url = match &req.url {
-        Url::Path(path) => path.as_str(),
-    };
-    log::info!("{} {}", method, url);
+/// RTSP 协议请求日志：默认唯一保留的 info 内容。
+/// 输出完整请求行（方法 + URL + RTSP 版本），即客户端发送的第一行；
+/// 完整头降到 debug 并脱敏 `Authorization`，仅在 `--verbose` 时输出。
+fn log_request(raw: &[String]) {
+    // raw 的第一行就是完整请求行，原样打印并去掉行尾换行。
+    if let Some(line) = raw.first() {
+        log::info!("{}", line.trim_end());
+    }
 
     if log::log_enabled!(log::Level::Debug) {
         let redacted: Vec<String> = raw
